@@ -297,9 +297,7 @@ class TransformerBlock(Module):
             if x_.dtype == torch.half:
                 s.append(x_.clamp_(-65504.0, 65504.0))
             else:
-                x_ = x_.half()
-                x_.clamp_(-65504.0, 65504.0)
-                s.append(x_)
+                s.append(x_.clamp(-65504.0, 65504.0).half())
 
         if self.layer_scalar_f is not None:
             x *= self.layer_scalar_f

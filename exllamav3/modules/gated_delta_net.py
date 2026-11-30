@@ -994,9 +994,9 @@ class GatedDeltaNet(Module):
         if x.shape[-1] < hidden:
             x = torch.nn.functional.pad(x, (0, hidden - x.shape[-1]))
         x = x.contiguous().view(1, m, hidden)
-        xh = torch.empty((mq.num_src, m, hidden), dtype = torch.half, device = x.device)
-        qkv = torch.empty((bsz, seqlen, self.qkv_proj.out_features), dtype = torch.float, device = x.device)
-        z = torch.empty((bsz, seqlen, self.z_proj.out_features), dtype = torch.float, device = x.device)
+        xh = g_tensor_cache.get(x.device, (mq.num_src, m, hidden), torch.half, "gdn_sl_xh")
+        qkv = g_tensor_cache.get(x.device, (bsz, seqlen, self.qkv_proj.out_features), torch.float, "gdn_sl_qkv")
+        z = g_tensor_cache.get(x.device, (bsz, seqlen, self.z_proj.out_features), torch.float, "gdn_sl_z")
         c_ptrs = mq.c_ptrs([qkv.view(m, -1), z.view(m, -1)])
         ext.exl3_mgemm(
             x,

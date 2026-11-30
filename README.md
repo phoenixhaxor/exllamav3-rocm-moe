@@ -53,6 +53,40 @@ and costs no expert slots.
 
 A Q4 cache for the MTP layer saves almost nothing (one attention layer) and did not help acceptance.
 
+### RDNA3 & AVX-512 Overhaul, Verification & 5-Slot Tuning (2026-11-30)
+
+This tree includes a comprehensive ROCm/RDNA3 + Ryzen AVX-512 overhaul targeting both numerical precision and throughput without precision-degrading shortcuts (all environment knobs are documented in `doc/env_vars.md`):
+
+- **Native RDNA3 Wave32 WMMA (`exllamav3_ext/rdna3_wmma.cu/.cuh`, wired into `hgemm.cu`):** `__builtin_amdgcn_wmma_f32_16x16x16_f16_w32` 2D & 3D strided-batched GEMM (`<=20 KB` LDS, true IEEE FP32 accumulation & direct FP32 output, eliminating the rocBLAS non-WMMA FP32 cliff).
+- **Native RDNA3 QSA sparse split/combine + direct prefill (`exllamav3_ext/rdna3_attn.cu`, `qsa_triton.py`, `bc_attn.py`):** deterministic 4-wave LDS merge and Wave32 QSA kernels (`R <= 64`, `PAGED=0/1`) plus `_qsa_sparse_direct_kernel` for single-split prefill.
+- **MoE prefill batching, reconstruction & HIP-graph safety:** `quant/reconstruct.cu` (32 KB exact LDS on ROCm for 2x occupancy), `EXL3_MOE_RECON_MIN_ROWS=2` (`block_sparse_mlp.py`), `MR=T` shared expert (`quant/exl3_rdna3.cu`) + graph-safe `act_epi`, deadlock-free 2-stage `gdn_core_mk` (`gdn.cu`), and fused 2-kernel `ple.cu`.
+- **N-gram & CPU AVX-512 worker overhaul:** 64-shard 4-way set-associative C++ RAM row cache (`EXL3_NGRAM_CACHE_MB=512`, `ngram.cu`), `O(seq_len)` bounded `prev_eos` scan, zero-malloc CSR expert grouping, L1-hot `transform_out_range` fused into Phase 1/3 (removing Phase 4/5 barriers on `nc==1`), AVX2+FMA `silu` & `fmadd` (`cpu/moe_mul1.cpp`), and per-row `EXL3_MOE_TAIL_RENORM=1` (`routing.cu`).
+- **ROCm deterministic kernel & thermal fixes:** fixed 64-bit AMDGPU LDS pointer handling (`det_smem_t = uintptr_t` in `det_gemm.cuh`, `routing_gemm.cu`, `hc_mix_tiled.cu`), eliminated divergent wave early-return before `__shfl_xor_sync` in `quant_a_kernel`, added `HSA_USERPTR_FOR_PAGED_MEM=0` to prevent KFD eviction hangs, and added `rocm_tests/rocm_env_and_thermal.sh` (`305 W` hardware minimum power cap helper).
+
+**Live RX 7900 XTX (`gfx1100`) + Ryzen 9 7950X3D kernel verification (`rocm_tests/verify_and_bench_upgrade.py` & `tests/test_routing_gemm_det.py`):**
+
+| Kernel / Subsystem | Numerical Parity | Measured Performance |
+|---|---|---|
+| RDNA3 Wave32 WMMA (`2D [512,2560]x[2560,4096]`) | `rel_err = 9.40e-6` vs FP32 | `160.4 us` (**67.0 TFLOPS**) |
+| RDNA3 Wave32 WMMA (`3D [16,48,1024]x[1024,2560]`) | `rel_err = 3.50e-6` vs FP32 | `102.8 us` (**39.2 TFLOPS**, **3.25x** vs rocBLAS FP32 `11.3 TF` in A/B) |
+| Native RDNA3 QSA (`K=2048`, `R=4 / 16 / 64`) | `max_err = 1.53e-5` vs PyTorch | `60.1 / 96.4 / 293.9 us` (**1.44x–2.53x** vs Triton/SDPA; `R=1`: `85.4` vs `50.3 us`) |
+| Deterministic Int8 Router (`routing_gemm_det`) | Bit-exact repeat, `R=37 vs R=2 = 0.0`, `rel_err = 3.82e-4` | `427.7 us` (`[37, 2560] -> [37, 512]`) |
+| Fused 2-Kernel PLE (`ple_forward_streams`) | `delta_err = 2.44e-4`, `conv_stream_err = 9.77e-4` | `181.1 us` (`B=2, S=16, H=4, D=2560`) |
+| N-Gram 64-Shard RAM Row Cache | Exact match (`0` diff) | `0.29 us` warm 8-row gather |
+| CPU MoE AVX-512 Worker | `8-thread vs 1-thread max_diff = 0.000e+00`, `0` pool anomalies | `504.5 us` (4-row batch) |
+
+**Live 512K Serving Profiles, 5-Slot Concurrency & Speed-vs-Accuracy Trade-off (TabbyAPI `:8098`, `Qwen3.8-Flash-Next` 3.05bpw YaRN x2, `max_batch_size: 5`, `EXL3_KV_STREAM=1`, `EXL3_NOGRAPH=moe,attn`):**
+
+| Profile (`305 W` Power Cap unless noted) | Prefill (`~780` / `~2.6K` / `~8.3K` tok) | 1-Slot Decode | 5-Slot Decode (per slot / aggregate) | GPU Temps after 5-slot load |
+|---|---|---|---|---|
+| **Pre-upgrade baseline** (`339 W`, `TAIL_SKIP=7` no renorm) | `316–329` / `697` / — tok/s | `65.0–84.9` tok/s | — | `junction 89–90°C`, `mem 86–96°C` |
+| **Profile 1 — Strict Lossless + Multi-GPU Det** (`TAIL_SKIP=0`, `ROUTING_DET=1`) | `461` / `755` / **`1,074`** tok/s | `40.9–46.2` tok/s | `11.2–12.4` / `~56–62` tok/s | `edge 72°C`, `junction 94°C`, `mem 95°C` |
+| **Profile 2 — Daily / Multi-Agent Recommended** (`ROUTING_DET=0`, `TAIL_SKIP=7`, `TAIL_RENORM=1`) | **`464` / `873`** / — tok/s | **`68.7–73.0`** tok/s | **`17.8–19.6`** (`21.3` tail) / **`~90–98`** tok/s (+58%) | **`edge 67°C`, `junction 84°C` (-10°C), `mem 88°C` (`225 W` avg)** |
+
+**Key operational findings:**
+- **`EXL3_ROUTING_DET=0` is a lossless free speedup on single-GPU setups (~18–20 ms/step saved):** `routing_gemm_det` emulates int8 tensor cores in software on RDNA3 purely for cross-architecture bit-identity across multi-GPU TP ranks. On a single GPU, `EXL3_ROUTING_DET=0` uses native FP16->FP32 matrix cores with equal or higher numerical precision, raising 5-slot aggregate decode by **+58%** and dropping GPU junction temperature by **10°C** (`94°C -> 84°C`).
+- **`EXL3_MOE_TAIL_SKIP=7` + `EXL3_MOE_TAIL_RENORM=1` vs strict lossless `0`:** Skipping routed CPU ranks 7–9 cuts DDR5 CPU MoE weight streaming by ~30% (10 experts -> 7), while `EXL3_MOE_TAIL_RENORM=1` rescales remaining expert weights back to sum 1.0 to eliminate the activation-norm shrinkage of unnormalized tail-skipping. Set `EXL3_MOE_TAIL_SKIP=0` (keeping `EXL3_ROUTING_DET=0`) whenever strict 10/10 expert lossless execution is needed.
+
 ### Current serving profile (2026-09-29)
 
 3.05 bpw, 192K context, Q8 KV cache, 8192-token prefill chunks, 380 of 512 experts per layer on the CPU (132 on the

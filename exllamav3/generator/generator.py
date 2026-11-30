@@ -879,8 +879,8 @@ class Generator:
                 conf, new_ids = torch.max(batch_logits, dim = -1)
             else:
                 new_ids = torch.argmax(batch_logits, dim = -1)
-            self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(new_ids)
             batch_ids.copy_(new_ids)
+            self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(batch_ids)
             cache_seqlens += 1
             if cal is not None:
                 c = conf.float().cpu()
@@ -988,25 +988,50 @@ class Generator:
             else:
                 couple = None
 
+        emb_mod = self.model.modules[0] if not self.model.loaded_tp else None
+        gpu_draft_loop = (
+            cal is None
+            and emb_mod is not None
+            and getattr(emb_mod, "device", None) is not None
+            and emb_mod.device.type == "cuda"
+        )
+        if gpu_draft_loop:
+            dev = temp_hidden.device
+            batch_ids_cur = batch_ids.to(dev, non_blocking = True)
+            block_index_cur = block_index.to(dev, non_blocking = True)
+            seqlens_cur = cache_seqlens.to(dev, non_blocking = True)
+            draft_ids_gpu = torch.empty((batch_size, window), dtype = batch_ids.dtype, device = dev)
+        else:
+            batch_ids_cur = batch_ids
+            block_index_cur = block_index
+            seqlens_cur = cache_seqlens
+            draft_ids_gpu = None
+
         for idx in range(window):
             params = {
                 "target_hidden": temp_hidden,
                 "attn_mode": "flash_attn",
-                "block_table": block_index,
+                "block_table": block_index_cur,
                 "cache": self.draft_cache,
-                "cache_seqlens": cache_seqlens,
+                "cache_seqlens": seqlens_cur,
+                "pinned_staging": not gpu_draft_loop,
             }
             if cal is not None:
                 params["export_draft_conf"] = True
             if couple is not None:
                 params["draft_sample"] = lambda logits, i = idx: couple.coupled_sample(logits, i)
-            batch_state = self.draft_model.forward(batch_ids, params)
+            batch_state = self.draft_model.forward(batch_ids_cur, params)
             lm_head = self.model.modules[self.model.logit_layer_idx]
             batch_state = lm_head.prepare_for_device(batch_state, params)
             new_ids = self.draft_model.sample_from_state(batch_state, params)
-            self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(new_ids)
-            batch_ids.copy_(new_ids)
-            cache_seqlens += 1
+            if gpu_draft_loop:
+                draft_ids_gpu[:, idx:idx+1] = new_ids
+                batch_ids_cur = new_ids
+                seqlens_cur = seqlens_cur + 1
+            else:
+                batch_ids.copy_(new_ids)
+                self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(batch_ids)
+                cache_seqlens += 1
             temp_hidden = batch_state
             draft_conf = params.get("draft_conf")
             if cal is not None and draft_conf is not None:
@@ -1017,6 +1042,9 @@ class Generator:
                 if idx + 1 < window and max(reach) < cal.confidence:
                     window = idx + 1
                     break
+
+        if gpu_draft_loop:
+            self.draft_ids_pinned[:batch_size, :window].copy_(draft_ids_gpu)
 
         if conf_cols and len(conf_cols) == window:
             self._draft_conf_round = {

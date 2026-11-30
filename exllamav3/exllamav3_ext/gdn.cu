@@ -2404,14 +2404,13 @@ void batched_state_replay(std::vector<StateReplayJob> const& jobs, int device_in
 }
 
 // ---------------------------------------------------------------------------------------------
-// GDN core "megakernel" for decode/verification (bsz 1, 128x128 heads, per-head decay): one
-// cooperative launch runs
-//   stage 1: the merged b/a GEMV (one warp per output) and the causal conv update, which reads the
-//            fp32 qkv projection directly (the bf16 cast of gated_delta_net_fused_op_3),
-//   grid-wide barrier,
-//   stage 2: the register-resident recurrence, computing beta and g of its head inline from b/a
-// in place of gdn_ba_gemv + gated_delta_net_fused_op_3 + conv1d_update + recurrence (four
-// launches and three dispatch gaps per layer). Same arithmetic as those kernels, term for term.
+// GDN core two-stage fused pipeline for decode/verification/batch (bsz >= 1, 128x128 heads,
+// per-head decay), 100% HIP-graph capturable and free of non-cooperative grid spin-barriers:
+//   stage 1: merged b/a GEMV (one warp per output) + causal conv1d update reading fp32 qkv
+//            directly (inline bf16 cast of gated_delta_net_fused_op_3, skipping mixed_qkv),
+//   stage 2: register-resident recurrence (computing beta and g inline from b/a) + optional
+//            gated-RMSNorm Hadamard epilogue for o_proj (skipping exl3_rdna3_had_kernel).
+// Same arithmetic as the standalone kernels, term for term.
 
 #ifdef __HIP_PLATFORM_AMD__
 
@@ -2421,31 +2420,6 @@ void batched_state_replay(std::vector<StateReplayJob> const& jobs, int device_in
 
 #include "quant/exl3_rdna3.cuh"
 #include "quant/exl3_rdna3_had.cuh"
-
-// Grid-wide barrier for a normally launched kernel whose blocks are all co-resident (the caller keeps the
-// grid far below one wave of residency). Single use per launch: the last block to arrive resets the counter
-// and publishes this launch's epoch, which the host advances every launch, so no reset kernel is needed
-__device__ __forceinline__ void gdn_mk_grid_barrier(unsigned* bar, unsigned epoch)
-{
-    __threadfence();
-    __syncthreads();
-    if (threadIdx.x == 0)
-    {
-        unsigned prev = __hip_atomic_fetch_add(&bar[0], 1u, __ATOMIC_ACQ_REL, __HIP_MEMORY_SCOPE_AGENT);
-        if (prev == gridDim.x - 1)
-        {
-            __hip_atomic_store(&bar[0], 0u, __ATOMIC_RELAXED, __HIP_MEMORY_SCOPE_AGENT);
-            __hip_atomic_store(&bar[1], epoch, __ATOMIC_RELEASE, __HIP_MEMORY_SCOPE_AGENT);
-        }
-        else
-        {
-            while (__hip_atomic_load(&bar[1], __ATOMIC_ACQUIRE, __HIP_MEMORY_SCOPE_AGENT) != epoch)
-                __builtin_amdgcn_s_sleep(1);
-        }
-    }
-    __syncthreads();
-    __threadfence();
-}
 
 struct GdnCoreArgs
 {
@@ -2482,9 +2456,6 @@ struct GdnCoreArgs
     float scale;
     int history_stride;
     GdnReplay replay;               // replay rewind, buf null: off
-    // grid barrier
-    unsigned* bar;
-    unsigned epoch;
     // optional epilogue: o_proj input transform with the gated RMSNorm (exl3_rdna3_had_kernel, GN path),
     // done per head by the last of its four recurrence blocks
     unsigned* head_cnt;             // [B * H], zero between launches
@@ -2673,23 +2644,43 @@ __device__ __forceinline__ void gdn_mk_conv_task(const GdnCoreArgs& a, int d, in
 
 template <bool save_history>
 __global__ __launch_bounds__(128)
-void gdn_core_mk_kernel(const GdnCoreArgs a)
+void gdn_core_stage1_kernel
+(
+    const half* __restrict__ x_ptr,
+    bfloat16* __restrict__ conv_state_ptr,
+    const int* __restrict__ conv_slots_ptr,
+    GdnCoreArgs a
+)
 {
+    a.x = x_ptr;
+    a.conv_state = conv_state_ptr;
+    a.slots = conv_slots_ptr;
+
     const int tid = threadIdx.x;
     const int lane = tid & 31;
     const int warp = tid >> 5;
 
     // Stage 1: b/a GEMV (one warp per (row, output)) and conv update (one thread per (batch, channel))
-    {
-        const int num_warps = gridDim.x * 4;
-        for (int task = blockIdx.x * 4 + warp; task < a.R * a.n_ba; task += num_warps)
-            gdn_mk_ba_task(a, task, lane);
-        const int num_threads = gridDim.x * 128;
-        for (int c = blockIdx.x * 128 + tid; c < a.B * a.F; c += num_threads)
-            gdn_mk_conv_task<save_history>(a, c % a.F, c / a.F);
-    }
+    const int num_warps = gridDim.x * 4;
+    for (int task = blockIdx.x * 4 + warp; task < a.R * a.n_ba; task += num_warps)
+        gdn_mk_ba_task(a, task, lane);
+    const int num_threads = gridDim.x * 128;
+    for (int c = blockIdx.x * 128 + tid; c < a.B * a.F; c += num_threads)
+        gdn_mk_conv_task<save_history>(a, c % a.F, c / a.F);
+}
 
-    gdn_mk_grid_barrier(a.bar, a.epoch);
+template <bool save_history>
+__global__ __launch_bounds__(128)
+void gdn_core_stage2_kernel
+(
+    float* __restrict__ recurrent_state_ptr,
+    const int* __restrict__ rule_slots_ptr,
+    const GdnCoreArgs a
+)
+{
+    const int tid = threadIdx.x;
+    const int lane = tid & 31;
+    const int warp = tid >> 5;
 
     // Stage 2: recurrence, one block per (batch, v head, 32-column chunk) as in
     // cuda_recurrent_gated_delta_rule_kernel_128_reg
@@ -2712,8 +2703,8 @@ void gdn_core_mk_kernel(const GdnCoreArgs a)
 
     const bfloat16* mixed_qkv = a.conv_out + (size_t) bi * seqlen * (3 * HEAD_DIM * num_k_heads + HEAD_DIM * (num_v_heads - num_k_heads));
     const float* ba = a.ba + (size_t) bi * seqlen * 2 * num_v_heads;
-    const int state_slot = a.slots ? a.slots[bi] : bi;
-    float* slot_state = a.recurrent_state + (size_t) state_slot * slot_size;
+    const int state_slot = rule_slots_ptr ? rule_slots_ptr[bi] : bi;
+    float* slot_state = recurrent_state_ptr + (size_t) state_slot * slot_size;
     bfloat16* core_attn_out = a.core_attn_out + (size_t) bi * seqlen * num_v_heads * HEAD_DIM;
 
     const int t = tid & 31;
@@ -2889,7 +2880,8 @@ bool gdn_core_mk
     const c10::optional<at::Tensor>& gn_g,      // gate z, [B, S, H, 128] bf16 or float
     float gn_eps,
     float gn_bias,
-    bool gn_sigmoid
+    bool gn_sigmoid,
+    Graph* graph
 )
 {
     #ifdef __HIP_PLATFORM_AMD__
@@ -2898,19 +2890,33 @@ bool gdn_core_mk
         const int S = (int) qkv.size(1);
         const int F = (int) qkv.size(2);
         const int K = (int) conv_w.size(1);
-        // Same conditions as the register-resident recurrence path (v split 4 needs bsz 1)
-        if (B != 1 || k_head_dim != 128 || v_head_dim != 128 || num_v_heads > 64 || num_v_heads % num_k_heads) return false;
+        // Two-stage fused pipeline supports B >= 1 (up to 512 total v_heads across the batch)
+        if (B < 1 || B * num_v_heads > 512 || k_head_dim != 128 || v_head_dim != 128 ||
+            num_v_heads > 64 || num_v_heads % num_k_heads) return false;
         if (K > CONV1D_MAX_K || conv_state.size(2) < K) return false;
         if (qkv.dtype() != at::kFloat || !qkv.is_contiguous() || !x.is_contiguous()) return false;
         if (F != 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim) return false;
         const bool use_replay = history && replay.has_value();
+        if (graph && use_replay) return false;
         if (history && !use_replay && recurrent_state.size(1) < S) return false;
         if (use_replay && (replay->size(1) < S || recurrent_state.size(1) < 2)) return false;
         TORCH_CHECK(ba.numel() == (int64_t) B * S * 2 * num_v_heads, "gdn_core_mk: bad ba scratch");
         TORCH_CHECK(conv_out.numel() == (int64_t) B * S * F, "gdn_core_mk: bad conv_out");
 
         const at::cuda::OptionalCUDAGuard device_guard(x.device());
-        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+
+        // Allocate persistent per-head counters BEFORE capture_stream sees any work (if first call happens
+        // on warmup, head_cnt_buf[dev] is already allocated before graph capture begins)
+        static unsigned* head_cnt_buf[MAX_DEVICES] = {};
+        const int dev = x.device().index();
+        constexpr int HEAD_CNT_WORDS = 512;
+        if (!head_cnt_buf[dev])
+        {
+            if (graph) return false;
+            cuda_check(cudaMalloc(&head_cnt_buf[dev], HEAD_CNT_WORDS * sizeof(unsigned)));
+            cuda_check(cudaMemset(head_cnt_buf[dev], 0, HEAD_CNT_WORDS * sizeof(unsigned)));
+        }
 
         GdnCoreArgs a;
         a.x = (const half*) x.data_ptr();
@@ -2945,35 +2951,21 @@ bool gdn_core_mk
         a.replay = use_replay ? GdnReplay { (char*) replay->data_ptr(), (int) replay->size(1), (int) replay->size(2) }
                               : GdnReplay { nullptr, 0, 0 };
 
-        // Barrier words and per-head counters per device, zeroed once; the epoch only has to differ from
-        // the previous launch's
-        static unsigned* bar[MAX_DEVICES] = {};
-        static unsigned epoch[MAX_DEVICES] = {};
-        const int dev = x.device().index();
-        constexpr int BAR_WORDS = 2 + 64;
-        if (!bar[dev])
-        {
-            cuda_check(cudaMalloc(&bar[dev], BAR_WORDS * sizeof(unsigned)));
-            cuda_check(cudaMemsetAsync(bar[dev], 0, BAR_WORDS * sizeof(unsigned), stream));
-        }
-        if (++epoch[dev] == 0) epoch[dev] = 1;
-        a.bar = bar[dev];
-        a.epoch = epoch[dev];
-
         // o_proj input transform epilogue: claims the RDNA3 input workspace for (core_attn_out, o_suh) so
-        // the following exl3_gemm_gnorm_gr launch skips its input kernel
-        a.head_cnt = bar[dev] + 2;
+        // the following exl3_gemm_gnorm_gr launch skips its input kernel (safe inside HIP graphs too since
+        // core_attn_out and gn_g are static slot buffers)
+        a.head_cnt = head_cnt_buf[dev];
         a.o_xh = nullptr;
         a.o_xcs = nullptr;
         if (o_suh.has_value() && gn_w.has_value() && gn_g.has_value() && gn_w->numel() == 128 &&
             (gn_w->dtype() == at::kBFloat16 || gn_w->dtype() == at::kFloat) &&
             (gn_g->dtype() == at::kBFloat16 || gn_g->dtype() == at::kFloat) &&
             gn_g->is_contiguous() && gn_w->is_contiguous() && gn_g->numel() == core_attn_out.numel() &&
-            core_attn_out.is_contiguous() && B * num_v_heads <= 64)
+            core_attn_out.is_contiguous() && B * num_v_heads <= HEAD_CNT_WORDS)
         {
             uint2* xh;
             float* xcs;
-            if (exl3_rdna3_prepare_input(dev, core_attn_out.data_ptr(), o_suh->data_ptr(), B * S, num_v_heads * 128, 1, &xh, &xcs))
+            if (exl3_rdna3_prepare_input(dev, core_attn_out.data_ptr(), o_suh->data_ptr(), B * S, num_v_heads * 128, 1, &xh, &xcs, true))
             {
                 a.o_xh = xh;
                 a.o_xcs = xcs;
@@ -2985,13 +2977,36 @@ bool gdn_core_mk
             }
         }
 
-        dim3 grid(B * num_v_heads * 4);
+        const int blocks1 = MIN(288, MAX(CEIL_DIVIDE(B * F, 128), CEIL_DIVIDE(B * S * 2 * num_v_heads, 4)));
+        dim3 grid1(blocks1);
+        dim3 grid2(B * num_v_heads * 4);
         dim3 block(128);
-        if (history) gdn_core_mk_kernel<true><<<grid, block, 0, stream>>>(a);
-        else         gdn_core_mk_kernel<false><<<grid, block, 0, stream>>>(a);
+        if (history)
+        {
+            gdn_core_stage1_kernel<true><<<grid1, block, 0, stream>>>(a.x, a.conv_state, a.slots, a);
+            gdn_core_stage2_kernel<true><<<grid2, block, 0, stream>>>(a.recurrent_state, a.slots, a);
+        }
+        else
+        {
+            gdn_core_stage1_kernel<false><<<grid1, block, 0, stream>>>(a.x, a.conv_state, a.slots, a);
+            gdn_core_stage2_kernel<false><<<grid2, block, 0, stream>>>(a.recurrent_state, a.slots, a);
+        }
+        if (graph)
+        {
+            void* fn1 = history ? (void*) gdn_core_stage1_kernel<true> : (void*) gdn_core_stage1_kernel<false>;
+            void* fn2 = history ? (void*) gdn_core_stage2_kernel<true> : (void*) gdn_core_stage2_kernel<false>;
+            graph->record_param(fn1, GP_gdn_ba_x, 0);
+            graph->record_param(fn1, GP_conv1d_state, 1);
+            graph->record_param(fn1, GP_conv1d_slots, 2);
+            graph->record_param(fn1, GP_end, 0);
+            graph->record_param(fn2, GP_gdn_rule_state, 0);
+            graph->record_param(fn2, GP_gdn_rule_slots, 1);
+            graph->record_param(fn2, GP_end, 0);
+        }
         cuda_check(cudaPeekAtLastError());
         return true;
     #else
+        (void) graph;
         return false;
     #endif
 }

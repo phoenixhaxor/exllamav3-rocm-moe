@@ -296,7 +296,8 @@ bool gdn_core_mk
     const c10::optional<at::Tensor>& gn_g,
     float gn_eps,
     float gn_bias,
-    bool gn_sigmoid
+    bool gn_sigmoid,
+    Graph* graph = nullptr
 );
 
 void gdn_mk_set(int enable);

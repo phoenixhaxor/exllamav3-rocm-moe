@@ -3,7 +3,7 @@ from typing_extensions import override
 import torch
 from ..model.config import Config
 from ..util.rope import RopeSettings, RoPE
-from ..util.tensor import get_for_device, to2
+from ..util.tensor import get_for_device, to2, g_tensor_cache
 from . import Module, Linear, RMSNorm, LayerNorm
 from ..constants import PAGE_SIZE
 from .multilinear import MultiLinear, SlicedMultiLinear
@@ -735,12 +735,12 @@ class Attention(Module):
             qg, kv = self.prealloc_qkv_out_1
             c_ptrs = self.prealloc_qkv_cptrs_1
         else:
-            qkvh = torch.empty((mq.num_src, m, self.q_proj.in_features), dtype = torch.half, device = x.device)
+            qkvh = g_tensor_cache.get(x.device, (mq.num_src, m, self.q_proj.in_features), torch.half, "attn_sl_qkvh")
             if self.interleaved_gate:
-                qg = torch.empty((1, m, 2 * n_q), dtype = torch.half, device = x.device)
+                qg = g_tensor_cache.get(x.device, (1, m, 2 * n_q), torch.half, "attn_sl_qg")
             else:
-                qg = torch.empty((2, m, n_q), dtype = torch.half, device = x.device)
-            kv = torch.empty((2, m, n_kv), dtype = torch.half, device = x.device)
+                qg = g_tensor_cache.get(x.device, (2, m, n_q), torch.half, "attn_sl_qg")
+            kv = g_tensor_cache.get(x.device, (2, m, n_kv), torch.half, "attn_sl_kv")
             c_ptrs = mq.c_ptrs([qg[0], kv[0], kv[1]] + ([qg[1]] if self.g_proj is not None else []))
         ext.exl3_mgemm(
             x,

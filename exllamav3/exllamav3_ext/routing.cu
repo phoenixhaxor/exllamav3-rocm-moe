@@ -895,11 +895,11 @@ void moe_split_map
 // `map`, also translates sel to physical slots in place and bumps the hit histogram (the
 // dynamic-placement duties of moe_split_map).
 //
-// Tail skip (tail_rank R > 0, EXL3_MOE_TAIL_SKIP): a CPU-resident expert that every row of the job ranks R-th or
-// lower among its top-k picks (by routing weight, 1-based) is left out: its picks get the -1 sentinel, so the worker
-// does not compute it and its share of the routed sum is dropped (the other picks keep their weights). The rule is
-// Strata's STRATA_ROUTE_TAIL_SKIP, applied over all rows of the job. stats (optional, int64 [2]) accumulates the
-// CPU-resident picks and the skipped ones
+// Tail skip (tail_rank R > 0, EXL3_MOE_TAIL_SKIP): evaluated per row (preserving batch/MTP
+// invariance) in O(topk) time. When tail_renorm (EXL3_MOE_TAIL_RENORM=1, default on) is active
+// and any CPU-resident pick in a row is skipped, all kept weights in that row are rescaled in
+// both `w` (device, consumed next by GPU routed combine) and `h_w` (pinned CPU slot) so that
+// the row's total routing weight sum is preserved identically.
 #define MOE_SPLIT_ISSUE_MAX_N 1024
 __global__ void moe_split_issue_kernel
 (
@@ -907,7 +907,7 @@ __global__ void moe_split_issue_kernel
     const int64_t* __restrict__ map,     // (E,) or null (static split: ids are physical already)
     float* __restrict__ hist,            // (E,) or null
     const half* __restrict__ y,          // (rows, h_) device, contiguous
-    const half* __restrict__ w,          // (rows, topk) device, contiguous
+    half* __restrict__ w,                // (rows, topk) device, contiguous (rescaled in place on tail_renorm)
     int32_t* __restrict__ h_sel,         // slot sel, mapped host (rows, topk)
     half* __restrict__ h_x,              // slot x, mapped host (rows, hi)
     half* __restrict__ h_w,              // slot w, mapped host (rows, topk)
@@ -920,18 +920,20 @@ __global__ void moe_split_issue_kernel
     const int slot_idx,
     const int topk,
     const int tail_rank,
+    const bool tail_renorm,
     unsigned long long* __restrict__ stats
 )
 {
     __shared__ int s_any;
     __shared__ int s_lc[MOE_SPLIT_ISSUE_MAX_N];
-    __shared__ unsigned char s_rank[MOE_SPLIT_ISSUE_MAX_N];
+    __shared__ float s_w[MOE_SPLIT_ISSUE_MAX_N];
     const int t = threadIdx.x;
     if (t == 0) s_any = 0;
     __syncthreads();
 
     const bool tail = tail_rank > 0 && n <= MOE_SPLIT_ISSUE_MAX_N && topk > 0;
     int any = 0;
+    int n_cpu = 0, n_skip = 0;
     for (int i = t; i < n; i += blockDim.x)
     {
         int64_t p = sel[i];
@@ -944,7 +946,6 @@ __global__ void moe_split_issue_kernel
         int32_t lc = p >= first_cpu ? (int32_t)(p - first_cpu) : -1;
         if (tail)
         {
-            // 0-based rank of this pick in its row: picks with a larger weight, ties broken by position
             const int row0 = (i / topk) * topk;
             const float wi = __half2float(w[i]);
             int r = 0;
@@ -953,8 +954,21 @@ __global__ void moe_split_issue_kernel
                 const float wj = __half2float(w[row0 + j]);
                 r += (wj > wi) || (wj == wi && row0 + j < i);
             }
-            s_lc[i] = lc;
-            s_rank[i] = (unsigned char) r;
+            if (lc >= 0)
+            {
+                n_cpu++;
+                if (r >= tail_rank - 1)
+                {
+                    n_skip++;
+                    lc = -1;
+                    // Mark skipped slot so GPU routed path never touches it either (it already has p >= first_cpu,
+                    // which GPU treats as non-resident; keep sel[i] >= first_cpu so GPU ignores it).
+                }
+            }
+            s_lc[i] = (p < first_cpu) ? -2 : lc;   // -2: GPU kept, >=0: CPU kept, -1: CPU skipped
+            s_w[i] = wi;
+            h_sel[i] = lc >= 0 ? lc : -1;
+            any |= (lc >= 0);
         }
         else
         {
@@ -964,27 +978,38 @@ __global__ void moe_split_issue_kernel
     }
     if (tail)
     {
-        __syncthreads();
-        int n_cpu = 0, n_skip = 0;
-        for (int i = t; i < n; i += blockDim.x)
-        {
-            int32_t lc = s_lc[i];
-            if (lc >= 0)
-            {
-                // Kept when any row ranks this expert above the tail
-                bool keep = false;
-                for (int k = 0; k < n && !keep; ++k)
-                    keep = s_lc[k] == lc && s_rank[k] < tail_rank - 1;
-                n_cpu++;
-                if (!keep) { n_skip++; lc = -1; }
-            }
-            h_sel[i] = lc;
-            any |= (lc >= 0);
-        }
         if (stats && (n_cpu | n_skip))
         {
             atomicAdd(&stats[0], (unsigned long long) n_cpu);
             atomicAdd(&stats[1], (unsigned long long) n_skip);
+        }
+        if (tail_renorm)
+        {
+            __syncthreads();
+            for (int r = t; r < rows; r += blockDim.x)
+            {
+                const int row0 = r * topk;
+                float sum_orig = 0.0f, sum_kept = 0.0f;
+                bool row_skipped = false;
+                for (int j = 0; j < topk; ++j)
+                {
+                    const float wj = s_w[row0 + j];
+                    sum_orig += wj;
+                    if (s_lc[row0 + j] == -1) row_skipped = true;
+                    else                      sum_kept += wj;
+                }
+                if (row_skipped && sum_kept > 0.0f)
+                {
+                    const float scale = __fdiv_rn(sum_orig, sum_kept);
+                    for (int j = 0; j < topk; ++j)
+                    {
+                        const half wh = (s_lc[row0 + j] == -1) ? __float2half_rn(0.0f)
+                                                               : __float2half_rn(s_w[row0 + j] * scale);
+                        w[row0 + j] = wh;
+                        s_w[row0 + j] = __half2float(wh);
+                    }
+                }
+            }
         }
     }
     if (any) atomicOr(&s_any, 1);
@@ -1035,7 +1060,7 @@ void moe_split_issue
     const c10::optional<at::Tensor>& map,
     const c10::optional<at::Tensor>& hist,
     const at::Tensor& y,
-    const at::Tensor& w,
+    at::Tensor w,
     int64_t h_sel_ptr,
     int64_t h_x_ptr,
     int64_t h_w_ptr,
@@ -1044,6 +1069,7 @@ void moe_split_issue
     const int64_t hi,
     const int64_t first_cpu,
     const int64_t tail_rank,
+    const bool tail_renorm,
     const c10::optional<at::Tensor>& stats
 )
 {
@@ -1065,13 +1091,13 @@ void moe_split_issue
         map ? (const int64_t*) map.value().data_ptr() : nullptr,
         hist ? (float*) hist.value().data_ptr() : nullptr,
         (const half*) y.data_ptr(),
-        (const half*) w.data_ptr(),
+        (half*) w.data_ptr(),
         reinterpret_cast<int32_t*>(h_sel_ptr),
         reinterpret_cast<half*>(h_x_ptr),
         reinterpret_cast<half*>(h_w_ptr),
         (int32_t*) dev_count.data_ptr(),
         n, rows, h_, (int) hi, (int) first_cpu, (int) slot_idx,
-        rows > 0 ? n / rows : 0, (int) tail_rank,
+        rows > 0 ? n / rows : 0, (int) tail_rank, tail_renorm,
         stats ? (unsigned long long*) stats.value().data_ptr() : nullptr
     );
     cuda_check(cudaPeekAtLastError());
@@ -1093,6 +1119,29 @@ __global__ void moe_split_collect_add_kernel
 )
 {
     if (dev_count[slot_idx] == 0) return;
+    if ((h_ & 3) == 0 && (ho & 3) == 0)
+    {
+        const int i4 = blockIdx.x * blockDim.x + threadIdx.x;
+        const int total4 = total >> 2;
+        if (i4 >= total4) return;
+        const int h4 = h_ >> 2, ho4 = ho >> 2;
+        const int row = i4 / h4;
+        const int c4 = i4 - row * h4;
+        const volatile uint4* vo4 = reinterpret_cast<const volatile uint4*>(h_out);
+        uint4 raw;
+        const size_t idx4 = (size_t) row * ho4 + c4;
+        raw.x = vo4[idx4].x;
+        raw.y = vo4[idx4].y;
+        raw.z = vo4[idx4].z;
+        raw.w = vo4[idx4].w;
+        float4 dst = reinterpret_cast<const float4*>(final_out)[i4];
+        dst.x += __uint_as_float(raw.x);
+        dst.y += __uint_as_float(raw.y);
+        dst.z += __uint_as_float(raw.z);
+        dst.w += __uint_as_float(raw.w);
+        reinterpret_cast<float4*>(final_out)[i4] = dst;
+        return;
+    }
     const int i = blockIdx.x * blockDim.x + threadIdx.x;
     if (i >= total) return;
     const int row = i / h_;

@@ -19,11 +19,13 @@ inline int moe_idle_sleep_us(int idle)
     if (idle < 65536 + 1024) return 50;
     static const int long_nap = [] {
         const char* value = std::getenv("EXL3_MOE_IDLE_SLEEP_US");
-        if (!value || !*value) return 50;
+        // Default 1000 us (1 ms) after >55 ms of complete inactivity so idle worker threads
+        // allow CPU CCDs to enter deep C-states (~20x fewer standby wakeups & lower idle heat)
+        if (!value || !*value) return 1000;
         char* end = nullptr;
         const long parsed = std::strtol(value, &end, 10);
         return end && *end == '\0' && parsed >= 50 && parsed <= 10000
-            ? static_cast<int>(parsed) : 50;
+            ? static_cast<int>(parsed) : 1000;
     }();
     return long_nap;
 }

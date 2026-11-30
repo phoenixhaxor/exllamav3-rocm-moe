@@ -170,8 +170,8 @@ void gr_dots_i8
         if (more) { issue_b(k0 + DOTS_KCH, (stg + 1) & 1); fetch_a(k0 + DOTS_KCH); }
         det_cp_async_commit();
         const int st = stg & 1;
-        const unsigned a_hi = det_smem_u32(st_ahi(st)), a_lo = det_smem_u32(st_alo(st));
-        const unsigned b_hi = det_smem_u32(st_bhi(st)), b_lo = det_smem_u32(st_blo(st));
+        const det_smem_t a_hi = det_smem_u32(st_ahi(st)), a_lo = det_smem_u32(st_alo(st));
+        const det_smem_t b_hi = det_smem_u32(st_bhi(st)), b_lo = det_smem_u32(st_blo(st));
 
         int acc_hh[2][2][4], acc_x[2][2][4];
         #pragma unroll
@@ -375,8 +375,8 @@ void gr_gate_i8
         if (stg + 1 < n_stages) issue((stg + 1) * GATE_KCH, (stg + 1) & 1);
         det_cp_async_commit();
         const int st = stg & 1;
-        const unsigned a_hi = det_smem_u32(st_ahi(st)), a_lo = det_smem_u32(st_alo(st));
-        const unsigned b_hi = det_smem_u32(st_bhi(st)), b_lo = det_smem_u32(st_blo(st));
+        const det_smem_t a_hi = det_smem_u32(st_ahi(st)), a_lo = det_smem_u32(st_alo(st));
+        const det_smem_t b_hi = det_smem_u32(st_bhi(st)), b_lo = det_smem_u32(st_blo(st));
         int acc_hh[2][4][4], acc_x[2][4][4];
         #pragma unroll
         for (int i = 0; i < 2; ++i)

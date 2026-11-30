@@ -28,10 +28,19 @@ allocation on the host-bound decode path); larger calls allocate per call.
 
 */
 
+#if defined(USE_ROCM) || defined(__HIP_PLATFORM_AMD__)
+// RDNA3 / ROCm: 64x64 single-stage tile uses 33,024 B (32.25 KB) LDS, well within gfx11's 64 KB
+// workgroup limit and allowing 3-4 workgroups/WGP (24-32 waves/WGP) with exact int32 Ozaki sdot4
+#define RG_BM 64
+#define RG_BN 64
+#define RG_THREADS 256
+#define RG_STAGES 1
+#else
 #define RG_BM 128
 #define RG_BN 64
 #define RG_THREADS 512
 #define RG_STAGES 2
+#endif
 #define RG_KCH 128
 #define RG_A_BYTES (2 * RG_BM * RG_KCH)
 #define RG_B_BYTES (2 * RG_BN * RG_KCH)
@@ -48,14 +57,14 @@ void quant_a_kernel(const half* __restrict__ a, signed char* __restrict__ ahi, s
 {
     const int idx = blockIdx.x * 256 + threadIdx.x;
     const int eighth = idx & 7, chunk = (idx >> 3) % KC, row = (idx >> 3) / KC;
-    if (row >= R) return;
+    const bool active = row < R;
     const int k = chunk * RG_KCH + eighth * 16;
     float v[16];
     #pragma unroll
     for (int q = 0; q < 2; ++q)
     {
         int4 raw = make_int4(0, 0, 0, 0);
-        if (k + q * 8 < K) raw = *(const int4*) (a + (size_t) row * K + k + q * 8);
+        if (active && k + q * 8 < K) raw = *(const int4*) (a + (size_t) row * K + k + q * 8);
         const half2* h2 = (const half2*) &raw;
         #pragma unroll
         for (int u = 0; u < 4; ++u) { float2 f = __half22float2(h2[u]); v[q * 8 + u * 2] = f.x; v[q * 8 + u * 2 + 1] = f.y; }
@@ -69,12 +78,12 @@ void quant_a_kernel(const half* __restrict__ a, signed char* __restrict__ ahi, s
     const float scale = m > 0.0f ? m : 1.0f;
     int4 hi4, lo4;
     det_quant16(v, __fdiv_rn(DET_QMAX, scale), hi4, lo4);
-    if (k < K)
+    if (active && k < K)
     {
         *(int4*) (ahi + (size_t) row * K + k) = hi4;
         *(int4*) (alo + (size_t) row * K + k) = lo4;
     }
-    if (eighth == 0) sa[(size_t) row * KC + chunk] = __fdiv_rn(scale, DET_QMAX);
+    if (active && eighth == 0) sa[(size_t) row * KC + chunk] = __fdiv_rn(scale, DET_QMAX);
 }
 
 __global__ __launch_bounds__(RG_THREADS)
@@ -104,7 +113,7 @@ void routing_gemm_i8_kernel
     {
         const int k0 = k_beg + chunk * RG_KCH;
         #pragma unroll
-        for (int q = 0; q < 2; ++q)
+        for (int q = 0; q < (RG_BM * 8) / RG_THREADS; ++q)
         {
             const int i = t + q * RG_THREADS, row = i / 8, cc = i % 8;
             const int gr = r0 + row, k = k0 + cc * 16;
@@ -113,8 +122,10 @@ void routing_gemm_i8_kernel
             det_cp_async16(det_smem_u32(st_ahi(st) + det_swz8(row, cc)), ahi + off, bytes);
             det_cp_async16(det_smem_u32(st_alo(st) + det_swz8(row, cc)), alo + off, bytes);
         }
+        #pragma unroll
+        for (int q = 0; q < (RG_BN * 8) / RG_THREADS; ++q)
         {
-            const int row = t / 8, cc = t % 8;
+            const int i = t + q * RG_THREADS, row = i / 8, cc = i % 8;
             const int ge = e0 + row, k = k0 + cc * 16;
             const int bytes = (ge < E) ? max(0, min(16, k_end - k)) : 0;
             const size_t off = bytes ? (size_t) ge * K + k : 0;
@@ -142,16 +153,28 @@ void routing_gemm_i8_kernel
             #pragma unroll
             for (int q = 0; q < 4; ++q) facc[i][j][q] = 0.0f;
 
-    issue(0, 0); det_cp_async_commit();
+    if constexpr (RG_STAGES > 1)
+    {
+        issue(0, 0); det_cp_async_commit();
+    }
     for (int chunk = 0; chunk < n_chunks; ++chunk)
     {
-        det_cp_async_wait<0>();
-        __syncthreads();
-        if (chunk + 1 < n_chunks) issue(chunk + 1, (chunk + 1) % RG_STAGES);
-        det_cp_async_commit();
+        if constexpr (RG_STAGES > 1)
+        {
+            det_cp_async_wait<0>();
+            __syncthreads();
+            if (chunk + 1 < n_chunks) issue(chunk + 1, (chunk + 1) % RG_STAGES);
+            det_cp_async_commit();
+        }
+        else
+        {
+            __syncthreads();
+            issue(chunk, 0);
+            __syncthreads();
+        }
         const int st = chunk % RG_STAGES;
-        const unsigned a_hi = det_smem_u32(st_ahi(st)), a_lo = det_smem_u32(st_alo(st));
-        const unsigned b_hi = det_smem_u32(st_bhi(st)), b_lo = det_smem_u32(st_blo(st));
+        const det_smem_t a_hi = det_smem_u32(st_ahi(st)), a_lo = det_smem_u32(st_alo(st));
+        const det_smem_t b_hi = det_smem_u32(st_bhi(st)), b_lo = det_smem_u32(st_blo(st));
         const float* sa_st = st_sa(st);
 
         int acc_hh[2][2][4], acc_x[2][2][4];
@@ -243,12 +266,8 @@ static RGWorkspace g_rg_ws[32];
 
 bool routing_gemm_det_fits(const at::Tensor& hidden, const at::Tensor& gate_i8, const at::Tensor& gate_sb, const at::Tensor& scores)
 {
-    #if defined(USE_ROCM) || defined(__HIP_PLATFORM_AMD__)
-    // 97 KB dynamic LDS ring + 512-thread blocks exceed gfx11 (64 KB per workgroup), and the
-    // kernel relies on cp.async / mma.sync. Deterministic routing only matters for TP, so ROCm
-    // takes the GEMV (bsz 1) and hgemm paths
-    return false;
-    #endif
+    static const bool det_rocm = !(std::getenv("EXL3_ROUTING_DET") && std::getenv("EXL3_ROUTING_DET")[0] == '0');
+    if (!det_rocm) return false;
     if (hidden.dtype() != at::kHalf || gate_i8.dtype() != at::kChar || gate_sb.dtype() != at::kFloat || scores.dtype() != at::kHalf) return false;
     if (!hidden.is_contiguous() || !gate_i8.is_contiguous() || !gate_sb.is_contiguous() || !scores.is_contiguous()) return false;
     const int K = hidden.size(-1);

@@ -426,7 +426,14 @@ class BCAttn:
         h_blocks = triton.cdiv(group, block_h)
         programs = rows * self.num_kv_heads * h_blocks
         block_n = 32
-        target = 2 * _get_sm_count(self.device)
+        kb, vb = (self.k_bits, self.v_bits) if self.quant else (0, 0)
+        use_rdna3_qsa = (
+            torch.version.hip and _rdna3_attn_enable and os.environ.get("EXL3_RDNA3_QSA", "1") != "0" and
+            self.head_dim in (128, 256) and kb == vb and kb in (0, 8) and
+            abs(float(self.sm_scale) - self.head_dim ** -0.5) < 1e-5
+        )
+        split_mult = int(os.environ.get("EXL3_RDNA3_QSA_SPLIT_MULT", 8)) if use_rdna3_qsa else 2
+        target = split_mult * _get_sm_count(self.device)
         splits = max(1, min(target // programs, -(-k_pad // (1 * block_n)), 128))
         per_split = -(-k_pad // splits)
         split_len = -(-per_split // block_n) * block_n
@@ -527,20 +534,31 @@ class BCAttn:
 
             # Quantized K/V: the gather reads the packed pages through the shared QC
             # loaders (scales + H32 appended to the runtime args, same as the dense slots)
-            ct = "*i32" if self.quant else "*fp16"
-            k_sp_split = _compile_kernel(dev, _qsa_sparse_split_kernel,
-                {"q": "*fp16", "k_cache": ct, "v_cache": ct, "block_table": "*i32",
-                 "indices": "*i32", "partial_o": "*fp32", "partial_ml": "*fp32",
-                 "k_len": "i32", "num_pages_per_seq": "i32", "num_splits": "i32",
-                 "split_len": "i32", "k_scales": "*fp16", "v_scales": "*fp16", "h32": "*fp16"}
-                | {n: "constexpr" for n in (
-                    "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
-                    "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV")},
-                dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
-                     page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
-                     scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
-                     PAGED = 1, QCK = self.k_bits, QCV = self.v_bits),
-                4, 2)
+            kb, vb = (self.k_bits, self.v_bits) if self.quant else (0, 0)
+            k_sp_split = None
+            if (
+                torch.version.hip and _rdna3_attn_enable and os.environ.get("EXL3_RDNA3_QSA", "1") != "0" and
+                self.head_dim in (128, 256) and kb == vb and kb in (0, 8) and
+                abs(float(self.sm_scale) - self.head_dim ** -0.5) < 1e-5
+            ):
+                k_sp_split = ext.rdna3_qsa_sparse_split_kernel(
+                    kb, self.head_dim, self.num_kv_heads, self.num_q_heads // self.num_kv_heads
+                )
+            if k_sp_split is None:
+                ct = "*i32" if self.quant else "*fp16"
+                k_sp_split = _compile_kernel(dev, _qsa_sparse_split_kernel,
+                    {"q": "*fp16", "k_cache": ct, "v_cache": ct, "block_table": "*i32",
+                     "indices": "*i32", "partial_o": "*fp32", "partial_ml": "*fp32",
+                     "k_len": "i32", "num_pages_per_seq": "i32", "num_splits": "i32",
+                     "split_len": "i32", "k_scales": "*fp16", "v_scales": "*fp16", "h32": "*fp16"}
+                    | {n: "constexpr" for n in (
+                        "n_q_heads", "n_kv_heads", "page_size", "head_dim", "K_pad", "scale",
+                        "BLOCK_H", "BLOCK_N", "PAGED", "QCK", "QCV")},
+                    dict(n_q_heads = self.num_q_heads, n_kv_heads = self.num_kv_heads,
+                         page_size = PAGE_SIZE, head_dim = self.head_dim, K_pad = k_pad,
+                         scale = float(self.sm_scale), BLOCK_H = block_h, BLOCK_N = block_n,
+                         PAGED = 1, QCK = self.k_bits, QCV = self.v_bits),
+                    4, 2)
 
             sp_rows_sub, sp_d_sub = combine_subtiles(block_h, self.head_dim)
             k_sp_combine = _compile_kernel(dev, _paged_attn_decode_combine_kernel,

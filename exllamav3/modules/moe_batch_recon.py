@@ -48,8 +48,8 @@ PAD_MAX = float(os.environ.get("EXL3_MOE_RECON_PAD", 1.1))
 # Accumulation when the tier is not writing into the layer's slot scratch (the streamed CPU
 # tier, and the GPU path with EXL3_MOE_FUSED_DET=0): one index_add_ per expert (bit-
 # reproducible, up to B launches per group) or a single atomic index_add_ over the padded slab.
-# Follows EXL3_MOE_FUSED_DET unless EXL3_MOE_RECON_DET is set explicitly
-DETERMINISTIC = os.environ.get("EXL3_MOE_RECON_DET", os.environ.get("EXL3_MOE_FUSED_DET", "0")) != "0"
+# Follows EXL3_MOE_FUSED_DET (default on = 1) unless EXL3_MOE_RECON_DET is set explicitly
+DETERMINISTIC = os.environ.get("EXL3_MOE_RECON_DET", os.environ.get("EXL3_MOE_FUSED_DET", "1")) != "0"
 # Down projection of the non-slot (index_add) mode in fp16, weights applied in fp32 (EXL3_MOE_RECON_DOWN_HALF=0: fp32 GEMM)
 DOWN_HALF = os.environ.get("EXL3_MOE_RECON_DOWN_HALF", "1") != "0"
 

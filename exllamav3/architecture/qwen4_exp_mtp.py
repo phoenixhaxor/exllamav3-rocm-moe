@@ -55,7 +55,7 @@ class Qwen4ExpMTPStackOut(Module):
         return self.mixer.get_compile_tensors(stc)
 
     def forward(self, x, params, out_dtype = None):
-        return x.flatten(-2).half()
+        return x.flatten(-2).clamp(-65504.0, 65504.0).half()
 
 
 class Qwen4ExpMTPModel(Model):

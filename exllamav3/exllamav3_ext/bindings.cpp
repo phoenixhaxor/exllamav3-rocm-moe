@@ -218,6 +218,8 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hgemm", &hgemm, "hgemm");
     m.def("hgemm_batched", &hgemm_batched, "hgemm_batched");
     m.def("rdna3_attn_split_kernel", &rdna3_attn_split_kernel, "rdna3_attn_split_kernel");
+    m.def("rdna3_qsa_sparse_split_kernel", &rdna3_qsa_sparse_split_kernel, "rdna3_qsa_sparse_split_kernel");
+    m.def("rdna3_qsa_sparse_attend", &rdna3_qsa_sparse_attend, "rdna3_qsa_sparse_attend");
     m.def("hgemm_recon", &hgemm_recon, "hgemm_recon");
     m.def("hgemm_f16acc", &hgemm_f16acc, "hgemm_f16acc");
     m.def("hgemm_f16acc_status", &hgemm_f16acc_status, "hgemm_f16acc_status");

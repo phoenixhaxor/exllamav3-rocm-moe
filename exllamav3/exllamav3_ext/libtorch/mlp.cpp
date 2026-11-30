@@ -41,8 +41,8 @@ void BC_GatedMLP::run_bszN_gr
     if (gu_ptrs_trellis)
     {
         // RDNA3: the gate/up matmul also writes the down projection's input transform of silu(g) * u
-        // (consumed by exl3_gemm_silu_gr below, which then skips its input kernel)
-        const bool act_epi = !graph && act_silu && act_limit == 0.0f && fuse_act_down;
+        // (consumed by exl3_gemm_silu_gr below, which then skips its input kernel; safe under HIP graphs too)
+        const bool act_epi = act_silu && act_limit == 0.0f && fuse_act_down;
         if (act_epi) exl3_rdna3_arm_act_epilogue(x.device().index(), down->suh.data_ptr());
         exl3_mgemm_gr
         (

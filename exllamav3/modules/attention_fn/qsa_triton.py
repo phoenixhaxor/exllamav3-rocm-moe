@@ -250,6 +250,103 @@ def _qsa_sparse_split_kernel(
         tl.store(partial_ml + ml_base + rows * 2 + 1, l)
 
 
+@triton.jit(do_not_specialize = ["k_len", "num_pages_per_seq"])
+def _qsa_sparse_direct_kernel(
+    q,                   # (R, n_q_heads, head_dim) fp16, normed + roped
+    k_cache,
+    v_cache,
+    block_table,
+    indices,             # (R, K_pad) i32 selected token positions, -1 padded
+    out,                 # (R, n_q_heads, head_dim) fp16 direct output
+    k_len,
+    num_pages_per_seq,
+    k_scales,
+    v_scales,
+    h32,
+    n_q_heads: tl.constexpr,
+    n_kv_heads: tl.constexpr,
+    page_size: tl.constexpr,
+    head_dim: tl.constexpr,
+    K_pad: tl.constexpr,
+    scale: tl.constexpr,
+    BLOCK_H: tl.constexpr,
+    BLOCK_N: tl.constexpr,
+    PAGED: tl.constexpr = 1,
+    QCK: tl.constexpr = 0,
+    QCV: tl.constexpr = 0,
+):
+    """Single-pass QSA sparse attention (splits == 1, prefill chunks): normalizes (+ H32 unrotates)
+    and writes fp16 `out` directly without partial_o / partial_ml buffers or a combine launch."""
+    pid = tl.program_id(0)
+
+    group_size = n_q_heads // n_kv_heads
+    h_blocks = tl.cdiv(group_size, BLOCK_H)
+    h_block = pid % h_blocks
+    bh = pid // h_blocks
+    batch = bh // n_kv_heads
+    kv_head = bh - batch * n_kv_heads
+
+    rows = tl.arange(0, BLOCK_H)
+    row_h_local = h_block * BLOCK_H + rows
+    q_head = kv_head * group_size + row_h_local
+    valid_row = row_h_local < group_size
+
+    offs_d = tl.arange(0, head_dim)
+    q_base = (batch * n_q_heads + q_head) * head_dim
+    q_tile = tl.load(q + q_base[:, None] + offs_d[None, :], mask = valid_row[:, None], other = 0.0)
+    if QCK > 0:
+        q_tile = _rot_h32(q_tile, h32, BLOCK_H, head_dim)
+
+    m = tl.full((BLOCK_H,), -float("inf"), tl.float32)
+    l = tl.full((BLOCK_H,), 0.0, tl.float32)
+    acc = tl.zeros((BLOCK_H, head_dim), tl.float32)
+
+    for n0 in range(0, k_len, BLOCK_N):
+        offs_n = n0 + tl.arange(0, BLOCK_N)
+        idx = tl.load(indices + batch * K_pad + offs_n, mask = offs_n < k_len, other = -1)
+        valid_n = (idx >= 0) & (offs_n < k_len)
+        idx_c = tl.where(valid_n, idx, 0)
+        if PAGED:
+            phys = tl.load(block_table + batch * num_pages_per_seq + idx_c // page_size,
+                           mask = valid_n, other = 0)
+            tok = phys * page_size + idx_c % page_size
+        else:
+            tok = idx_c
+
+        if QCK > 0:
+            k_tile = _qc_load_kt(k_cache, k_scales, tok, kv_head, offs_d, valid_n, QCK, n_kv_heads, head_dim, head_dim)
+        else:
+            k_ptrs = k_cache + ((tok[None, :] * n_kv_heads + kv_head) * head_dim + offs_d[:, None])
+            k_tile = tl.load(k_ptrs, mask = valid_n[None, :], other = 0.0)
+        scores = tl.dot(q_tile, k_tile) * scale
+
+        valid = valid_row[:, None] & valid_n[None, :]
+        scores = tl.where(valid, scores, -float("inf"))
+
+        m_new = tl.maximum(m, tl.max(scores, axis = 1))
+        m_exp = tl.where(m_new == -float("inf"), 0.0, m_new)
+        p = tl.exp(scores - m_exp[:, None])
+        p = tl.where(valid, p, 0.0)
+        alpha = tl.where(m == -float("inf"), 0.0, tl.exp(m - m_exp))
+        l = l * alpha + tl.sum(p, axis = 1)
+
+        if QCV > 0:
+            v_tile = _qc_load_v(v_cache, v_scales, tok, kv_head, offs_d, valid_n, QCV, n_kv_heads, head_dim, head_dim)
+        else:
+            v_ptrs = v_cache + ((tok[:, None] * n_kv_heads + kv_head) * head_dim + offs_d[None, :])
+            v_tile = tl.load(v_ptrs, mask = valid_n[:, None], other = 0.0)
+        acc = acc * alpha[:, None] + tl.dot(p.to(v_tile.dtype), v_tile)
+        m = m_new
+
+    inv_l = tl.where(l > 0.0, 1.0 / l, 0.0)
+    out_f = acc * inv_l[:, None]
+    if QCV > 0:
+        out_h = _rot_h32(out_f.to(tl.float16), h32, BLOCK_H, head_dim)
+    else:
+        out_h = out_f.to(tl.float16)
+    tl.store(out + q_base[:, None] + offs_d[None, :], out_h, mask = valid_row[:, None])
+
+
 import os as _os
 _QSA_BN = int(_os.environ.get("EXL3_QSA_BN", 32))
 _QSA_NW = int(_os.environ.get("EXL3_QSA_NW", 4))
@@ -282,12 +379,14 @@ def qsa_sparse_attend_rows(
     cache positions mapped through it (the cached path). Splits size to the grid, so few
     rows (decode fallback) still fill the device. Returns (R, n_q_heads, head_dim) fp16."""
     from .triton_paged import _paged_attn_decode_combine_kernel
+    from ...ext import exllamav3_ext as ext
+    from ...util.tensor import g_tensor_cache
     R, H, hd = q.shape
     if qc is not None:
         k_scales, v_scales, k_bits, v_bits = qc
         assert n_kv_heads is not None, "qsa_sparse_attend_rows: packed K/V requires n_kv_heads"
         kvh = n_kv_heads
-        h32 = _get_h32(q.device)
+        h32 = None
     else:
         k_scales, v_scales, k_bits, v_bits = q, q, 0, 0
         kvh = k.shape[1]
@@ -304,12 +403,50 @@ def qsa_sparse_attend_rows(
         and indices.is_contiguous() and k_scales.is_contiguous() and v_scales.is_contiguous()
     assert not paged or (block_table.is_contiguous() and block_table.shape[0] == R)
 
+    o = torch.empty((R, H, hd), dtype = torch.half, device = dev)
+
+    # Native RDNA3 HIP fast path for decode / MTP / Lookup / batch (R <= 64), both PAGED=0
+    # (EXL3_KV_STREAM=1 staged flat K/V) and PAGED=1, avoiding 10/16 WMMA padding waste & Triton overhead
+    if (
+        torch.version.hip and R <= 64 and h_blocks == 1 and hd in (128, 256) and
+        k_bits == v_bits and k_bits in (0, 8) and group <= 8
+    ):
+        mult = int(_os.environ.get("EXL3_RDNA3_QSA_SPLIT_MULT", 8))
+        r_splits = max(1, min(mult * _get_sms(dev) // programs, -(-K_pad // 32), 128))
+        po = g_tensor_cache.get_bucketed(dev, programs * r_splits * BLOCK_H * hd, torch.float, "qsa_sp_po")
+        pm = g_tensor_cache.get_bucketed(dev, programs * r_splits * BLOCK_H * 2, torch.float, "qsa_sp_pm")
+        if ext.rdna3_qsa_sparse_attend(
+            q, k, v, indices, block_table if paged else None, page_size if paged else 0,
+            k_bits, k_scales if qc is not None else None, v_scales if qc is not None else None,
+            kvh, float(sm_scale), po, pm, o
+        ):
+            return o
+
+    if h32 is None:
+        h32 = _get_h32(dev)
+
     splits = max(1, min(2 * _get_sms(dev) // programs, -(-K_pad // (1 * BLOCK_N)), 128))
     per_split = -(-K_pad // splits)
     split_len = -(-per_split // BLOCK_N) * BLOCK_N
-    partial_o = torch.empty((programs * splits * BLOCK_H * hd,), dtype = torch.float, device = dev)
-    partial_ml = torch.empty((programs * splits * BLOCK_H * 2,), dtype = torch.float, device = dev)
-    o = torch.empty((R, H, hd), dtype = torch.half, device = dev)
+
+    # Prefill fast path (splits == 1): normalize (+ H32 unrotate) and write fp16 `o` directly
+    # inside _qsa_sparse_direct_kernel, eliminating ~268 MB partial_o alloc + 6.44 GB VRAM traffic/chunk
+    if splits == 1:
+        with torch.cuda.device(dev):
+            _qsa_sparse_direct_kernel[(programs,)](
+                q, k, v, block_table if paged else indices, indices, o,
+                K_pad, block_table.shape[1] if paged else 0,
+                k_scales, v_scales, h32,
+                n_q_heads = H, n_kv_heads = kvh, page_size = page_size if paged else 1,
+                head_dim = hd, K_pad = K_pad, scale = float(sm_scale),
+                BLOCK_H = BLOCK_H, BLOCK_N = BLOCK_N, PAGED = 1 if paged else 0,
+                QCK = k_bits, QCV = v_bits,
+                num_warps = _QSA_NW, num_stages = _QSA_NS,
+            )
+        return o
+
+    partial_o = g_tensor_cache.get_bucketed(dev, programs * splits * BLOCK_H * hd, torch.float, "qsa_sp_po")
+    partial_ml = g_tensor_cache.get_bucketed(dev, programs * splits * BLOCK_H * 2, torch.float, "qsa_sp_pm")
 
     # Triton JIT launches on the CURRENT device; with a model split across GPUs this
     # layer's device need not be current

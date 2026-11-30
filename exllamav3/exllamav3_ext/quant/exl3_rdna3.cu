@@ -18,7 +18,7 @@ namespace
     uint2* g_xh[MAX_DEVICES] = {};
     float* g_xcs[MAX_DEVICES] = {};
     // A producer wrote the transformed input of the next matmul on (A, suh_tab) into xh / xcs
-    struct Prepared { const void* A; const void* suh_tab; int m, k, num_src; uint2* xh; float* xcs; };
+    struct Prepared { const void* A; const void* suh_tab; int m, k, num_src; uint2* xh; float* xcs; bool graph_safe; };
     Prepared g_prepared[MAX_DEVICES] = {};
     // Second input workspace, written by the gate/up epilogue while the mgemm still reads g_xh
     uint2* g_xh2[MAX_DEVICES] = {};
@@ -123,7 +123,7 @@ static void choose_splits(int items, int kblocks, size_t ws_per_split, int devic
 
 #endif
 
-bool exl3_rdna3_prepare_input(int device, const void* A, const void* suh_tab, int m, int k, int num_src, uint2** xh, float** xcs)
+bool exl3_rdna3_prepare_input(int device, const void* A, const void* suh_tab, int m, int k, int num_src, uint2** xh, float** xcs, bool graph_safe)
 {
     #ifdef __HIP_PLATFORM_AMD__
         if (!exl3_rdna3_enabled()) return false;
@@ -133,11 +133,12 @@ bool exl3_rdna3_prepare_input(int device, const void* A, const void* suh_tab, in
         if ((size_t) num_src * m * k * 2 > EXL3_RDNA3_XH_BYTES) return false;
         if ((size_t) num_src * m * (k / 128) > EXL3_RDNA3_XCS_FLOATS) return false;
         if (!g_ws[device]) exl3_rdna3_prepare(device);
-        g_prepared[device] = { A, suh_tab, m, k, num_src, g_xh[device], g_xcs[device] };
+        g_prepared[device] = { A, suh_tab, m, k, num_src, g_xh[device], g_xcs[device], graph_safe };
         *xh = g_xh[device];
         *xcs = g_xcs[device];
         return true;
     #else
+        (void) graph_safe;
         return false;
     #endif
 }
@@ -224,7 +225,7 @@ bool exl3_rdna3_gemm
             choose_splits(groups * row_chunks, kblocks, (size_t) m * size_n * sizeof(float), device, splits, ks_per_split);
 
             const int had_tasks = m * kblocks;
-            const bool prepared = !graph && r0 == 0 && m == size_m && pr.A == (const void*) A &&
+            const bool prepared = (!graph || pr.graph_safe) && r0 == 0 && m == size_m && pr.A == (const void*) A &&
                                   pr.suh_tab == (const void*) suh && pr.m == size_m && pr.k == size_k && pr.num_src == 1;
             if (prepared)
             {
@@ -239,12 +240,15 @@ bool exl3_rdna3_gemm
                 xh, B32, C_r, m, size_k, size_n, counters, xcs, ws, svh, splits, ks_per_split, Exl3Rdna3MTab {}
             );
 
-            // Graph patching: callers bind the input (A) and output (C) pointers; the transformed
-            // input, workspace and counters are static per device
+            // Graph patching: callers bind the input (A, if had_kernel ran) and output (C) pointers;
+            // the transformed input, workspace and counters are static per device
             if (graph && r0 == 0)
             {
-                graph->record_param((void*) exl3_rdna3_had_kernel, GP_gemm_A, 0);
-                graph->record_param((void*) exl3_rdna3_had_kernel, GP_end, 0);
+                if (!prepared)
+                {
+                    graph->record_param((void*) exl3_rdna3_had_kernel, GP_gemm_A, 0);
+                    graph->record_param((void*) exl3_rdna3_had_kernel, GP_end, 0);
+                }
                 graph->record_param((void*) kernel, GP_gemm_C, 2);
                 graph->record_param((void*) kernel, GP_end, 0);
             }
@@ -309,7 +313,7 @@ bool exl3_rdna3_mgemm
         uint2* xh = g_xh[device];
         float* xcs = g_xcs[device];
         const Prepared& pr = g_prepared[device];
-        const bool prepared = !graph && pr.A == (const void*) A && pr.suh_tab == (const void*) suh_tab &&
+        const bool prepared = (!graph || pr.graph_safe) && pr.A == (const void*) A && pr.suh_tab == (const void*) suh_tab &&
                               pr.m == size_m && pr.k == size_k && pr.num_src == num_src;
         g_prepared[device].A = nullptr;
         if (prepared)
@@ -323,10 +327,11 @@ bool exl3_rdna3_mgemm
 
         Exl3Rdna3MTab mt { b_tab, svh_tab, c_tab, n_stride_tab, src_tab };
 
-        // Gated MLP epilogue (armed by the caller): gate / up outputs contiguous in C, fp16
+        // Gated MLP epilogue (armed by the caller): gate / up outputs contiguous in C, fp16.
+        // Safe inside HIP graphs too because C (gu_n), act_suh, g_xh2, g_xcs2 and g_act_cnt are static
         const void* act_suh = g_act_suh[device];
         g_act_suh[device] = nullptr;
-        const bool act = act_suh && !graph && num_entries == 2 && !c_fp32 && !c_tab && !n_stride_tab &&
+        const bool act = act_suh && num_entries == 2 && !c_fp32 && !c_tab && !n_stride_tab &&
                          (size_t) size_m * size_n * 2 <= XH2_BYTES && (size_t) size_m * groups <= XCS2_FLOATS &&
                          row_chunks * groups <= EXL3_RDNA3_MAX_COUNTERS;
         if (act)
@@ -345,13 +350,16 @@ bool exl3_rdna3_mgemm
             splits, ks_per_split, mt
         );
         if (act)
-            g_prepared[device] = { C, act_suh, size_m, size_n, 1, g_xh2[device], g_xcs2[device] };
+            g_prepared[device] = { C, act_suh, size_m, size_n, 1, g_xh2[device], g_xcs2[device], true };
 
         // Graph patching: the input (A) only; output tables and pointers are static
         if (graph)
         {
-            graph->record_param((void*) exl3_rdna3_had_kernel, GP_mgemm_A, 0);
-            graph->record_param((void*) exl3_rdna3_had_kernel, GP_end, 0);
+            if (!prepared)
+            {
+                graph->record_param((void*) exl3_rdna3_had_kernel, GP_mgemm_A, 0);
+                graph->record_param((void*) exl3_rdna3_had_kernel, GP_end, 0);
+            }
             graph->record_param((void*) kernel, GP_mgemm_C, 2);
             graph->record_param((void*) kernel, GP_end, 0);
         }
@@ -389,6 +397,7 @@ void moe_prep_kernel
     const int64_t* __restrict__ sel,
     int topk,
     int P,                          // routed pairs; rows P .. P + T - 1 of the grid are shared-expert rows
+    int T,
     int num_local,
     const uint64_t* __restrict__ g_tr, const uint64_t* __restrict__ g_suh, const uint64_t* __restrict__ g_svh,
     const uint64_t* __restrict__ u_tr, const uint64_t* __restrict__ u_suh, const uint64_t* __restrict__ u_svh,
@@ -432,18 +441,27 @@ void moe_prep_kernel
                 gate_out[t] = sh_gate ? 1.0f / (1.0f + __expf(-v)) : 1.0f;
             }
         }
+        // Shared expert runs as one multi-row (size_m = T) launch over 2 entries (gate, up),
+        // reading shared weights once instead of T times
+        if (t == 0 && blockIdx.x == 0 && threadIdx.x == 0)
+        {
+            b_tab[2 * P]     = gt[0];
+            b_tab[2 * P + 1] = ut[0];
+            s_tab[2 * P]     = gv[0];
+            s_tab[2 * P + 1] = uv[0];
+        }
     }
     else
     {
         e = sel[p];
         active = e >= 0 && e < num_local;
-    }
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-    {
-        b_tab[2 * p]     = active ? gt[e] : 0;
-        b_tab[2 * p + 1] = active ? ut[e] : 0;
-        s_tab[2 * p]     = active ? gv[e] : 0;
-        s_tab[2 * p + 1] = active ? uv[e] : 0;
+        if (blockIdx.x == 0 && threadIdx.x == 0)
+        {
+            b_tab[2 * p]     = active ? gt[e] : 0;
+            b_tab[2 * p + 1] = active ? ut[e] : 0;
+            s_tab[2 * p]     = active ? gv[e] : 0;
+            s_tab[2 * p + 1] = active ? uv[e] : 0;
+        }
     }
     if (!active) return;
     const int kblocks = size_k / 128;
@@ -454,9 +472,18 @@ void moe_prep_kernel
     const int lane = threadIdx.x & 31;
     const half2* ap = (const half2*) (y + (size_t) t * size_k + c * 128 + lane * 4);
     const half* suh = (const half*) (proj ? us[e] : gs[e]);
-    const int src = 2 * p + proj;
-    exl3_rdna3_had::transform_block(ap[0], ap[1], suh, xh + (size_t) src * (size_k / 16) * 4,
-                                    xcs + (size_t) src * kblocks, 0, c, size_k, lane);
+    if (shared)
+    {
+        const size_t sh_src = (size_t) 2 * P + (size_t) proj * T;
+        exl3_rdna3_had::transform_block(ap[0], ap[1], suh, xh + sh_src * (size_k / 16) * 4,
+                                        xcs + sh_src * kblocks, t, c, size_k, lane);
+    }
+    else
+    {
+        const int src = 2 * p + proj;
+        exl3_rdna3_had::transform_block(ap[0], ap[1], suh, xh + (size_t) src * (size_k / 16) * 4,
+                                        xcs + (size_t) src * kblocks, 0, c, size_k, lane);
+    }
 }
 
 __global__ __launch_bounds__(256)
@@ -465,6 +492,7 @@ void moe_act_kernel
     const half* __restrict__ c_gu,
     const int64_t* __restrict__ sel,
     int P,
+    int T,
     int num_local,
     const uint64_t* __restrict__ d_tr, const uint64_t* __restrict__ d_suh, const uint64_t* __restrict__ d_svh,
     const uint64_t* __restrict__ sh,
@@ -477,19 +505,28 @@ void moe_act_kernel
 {
     const int p = blockIdx.y;
     const bool shared = p >= P;
+    const int t = shared ? p - P : 0;
     int64_t e = 0;
     bool active = true;
     const uint64_t *dt = d_tr, *ds = d_suh, *dv = d_svh;
-    if (shared) { dt = sh + SH_DT; ds = sh + SH_DSUH; dv = sh + SH_DSVH; }
+    if (shared)
+    {
+        dt = sh + SH_DT; ds = sh + SH_DSUH; dv = sh + SH_DSVH;
+        if (t == 0 && blockIdx.x == 0 && threadIdx.x == 0)
+        {
+            b_tab[P] = dt[0];
+            s_tab[P] = dv[0];
+        }
+    }
     else
     {
         e = sel[p];
         active = e >= 0 && e < num_local;
-    }
-    if (blockIdx.x == 0 && threadIdx.x == 0)
-    {
-        b_tab[p] = active ? dt[e] : 0;
-        s_tab[p] = active ? dv[e] : 0;
+        if (blockIdx.x == 0 && threadIdx.x == 0)
+        {
+            b_tab[p] = active ? dt[e] : 0;
+            s_tab[p] = active ? dv[e] : 0;
+        }
     }
     if (!active) return;
     const int kblocks = size_i / 128;
@@ -503,8 +540,10 @@ void moe_act_kernel
         return h2rcp(__hadd2(one, h2exp(__hneg2(x))));
     };
     const size_t o = (size_t) c * 128 + lane * 4;
-    const half2* gp = (const half2*) (c_gu + (size_t) (2 * p) * size_i + o);
-    const half2* up = (const half2*) (c_gu + (size_t) (2 * p + 1) * size_i + o);
+    const size_t g_row = shared ? (size_t) (2 * P + t) : (size_t) (2 * p);
+    const size_t u_row = shared ? (size_t) (2 * P + T + t) : (size_t) (2 * p + 1);
+    const half2* gp = (const half2*) (c_gu + g_row * size_i + o);
+    const half2* up = (const half2*) (c_gu + u_row * size_i + o);
     half2 x01 = gp[0], x23 = gp[1];
     x01 = __hmul2(__hmul2(x01, sigmoid2(x01)), up[0]);
     x23 = __hmul2(__hmul2(x23, sigmoid2(x23)), up[1]);
@@ -612,22 +651,25 @@ bool exl3_rdna3_moe_decode
         const int cb = mul1 ? 2 : (mcg ? 1 : 0);
         const BitsK bgu = bits_from_K((float) K_gu);
         const BitsK bd = bits_from_K((float) K_d);
-        int mr;
+        int mr, mr_sgu = 1, mr_sd = 1;
         fp_exl3_rdna3_kernel k_gu = select_kernel(1, bgu.bits, bgu.half, cb, false, mr);
         fp_exl3_rdna3_kernel k_d = select_kernel(1, bd.bits, bd.half, cb, true, mr);
         fp_exl3_rdna3_kernel k_sgu = nullptr, k_sd = nullptr;
         if (shared)
         {
             const BitsK bs = bits_from_K((float) K_sh);
-            k_sgu = select_kernel(1, bs.bits, bs.half, cb, false, mr);
-            k_sd = select_kernel(1, bs.bits, bs.half, cb, true, mr);
+            k_sgu = select_kernel(T, bs.bits, bs.half, cb, false, mr_sgu);
+            k_sd = select_kernel(T, bs.bits, bs.half, cb, true, mr_sd);
             if (!k_sgu || !k_sd) return false;
         }
         if (!k_gu || !k_d) return false;
 
         const int groups_gu = I / 128, kb_gu = H / 128;
         const int groups_d = H / 128, kb_d = I / 128;
+        const int rc_sgu = shared ? (T + mr_sgu - 1) / mr_sgu : 0;
+        const int rc_sd = shared ? (T + mr_sd - 1) / mr_sd : 0;
         if (groups_gu * 2 * P > EXL3_RDNA3_MAX_COUNTERS || groups_d * P > EXL3_RDNA3_MAX_COUNTERS) return false;
+        if (shared && (groups_gu * rc_sgu * 2 > EXL3_RDNA3_MAX_COUNTERS || groups_d * rc_sd > EXL3_RDNA3_MAX_COUNTERS)) return false;
 
         if (!g_ws[device]) exl3_rdna3_prepare(device);
         g_prepared[device].A = nullptr;   // the input workspaces are overwritten here
@@ -648,43 +690,59 @@ bool exl3_rdna3_moe_decode
         half* cgu = (half*) c_gu.data_ptr();
         float* cd = (float*) c_d.data_ptr();
 
+        // Scale split heuristic by the expected GPU-resident fraction when experts are CPU-split
+        // (hot/cold placement concentrates ~2x the uniform share onto GPU experts), while keeping
+        // workspace/counter budgets sized for all entries
+        const int64_t E_tot = g_tr.size(0);
+        auto est_entries = [&] (int entries) -> int
+        {
+            if (num_local <= 0 || E_tot <= 0 || num_local >= E_tot) return entries;
+            const int64_t num = MIN(num_local * 2, E_tot);
+            return MAX(1, (int) (((int64_t) entries * num + E_tot - 1) / E_tot));
+        };
+
         moe_prep_kernel<<<dim3((2 * kb_gu + 7) / 8, PS), 256, 0, stream>>>
         (
-            (const half*) y.data_ptr(), (const int64_t*) sel.data_ptr(), topk, P, (int) num_local,
+            (const half*) y.data_ptr(), (const int64_t*) sel.data_ptr(), topk, P, T, (int) num_local,
             P64(g_tr), P64(g_suh), P64(g_svh), P64(u_tr), P64(u_suh), P64(u_svh),
             sh, shg, gate, b_gu, s_gu, xh, xcs, H
         );
 
-        auto launch = [&] (fp_exl3_rdna3_kernel k, int entries, int groups, int kblocks, int size_k, int size_n,
-                           const uint64_t* b, const uint64_t* s, uint2* x, float* xs, void* C, bool fp32)
+        auto launch = [&] (fp_exl3_rdna3_kernel k, int size_m, int row_chunks, int entries, int split_items,
+                           int groups, int kblocks, int size_k, int size_n,
+                           const uint64_t* b, const uint64_t* s, uint2* x, float* xs, void* C)
         {
             int splits, ks;
-            choose_splits(groups * entries, kblocks, (size_t) entries * size_n * sizeof(float), device, splits, ks);
+            choose_splits(split_items, kblocks, (size_t) entries * size_m * size_n * sizeof(float), device, splits, ks);
+            if (splits > 1 && groups * row_chunks * entries > EXL3_RDNA3_MAX_COUNTERS)
+            {
+                splits = 1;
+                ks = kblocks * 8;
+            }
             Exl3Rdna3MTab mt {};
             mt.b = b;
             mt.svh = s;
-            k<<<dim3(groups * splits, 1, entries), EXL3_RDNA3_THREADS, 0, stream>>>
+            k<<<dim3(groups * splits, row_chunks, entries), EXL3_RDNA3_THREADS, 0, stream>>>
             (
-                x, nullptr, C, 1, size_k, size_n, g_counters[device], xs, g_ws[device], nullptr, splits, ks, mt
+                x, nullptr, C, size_m, size_k, size_n, g_counters[device], xs, g_ws[device], nullptr, splits, ks, mt
             );
-            (void) fp32;
         };
 
-        launch(k_gu, 2 * P, groups_gu, kb_gu, H, I, b_gu, s_gu, xh, xcs, cgu, false);
+        launch(k_gu, 1, 1, 2 * P, groups_gu * est_entries(2 * P), groups_gu, kb_gu, H, I, b_gu, s_gu, xh, xcs, cgu);
         if (shared)
-            launch(k_sgu, 2 * Ts, groups_gu, kb_gu, H, I, b_gu + 2 * P, s_gu + 2 * P,
-                   xh + (size_t) 2 * P * (H / 16) * 4, xcs + (size_t) 2 * P * kb_gu, cgu + (size_t) 2 * P * I, false);
+            launch(k_sgu, T, rc_sgu, 2, groups_gu * rc_sgu * 2, groups_gu, kb_gu, H, I, b_gu + 2 * P, s_gu + 2 * P,
+                   xh + (size_t) 2 * P * (H / 16) * 4, xcs + (size_t) 2 * P * kb_gu, cgu + (size_t) 2 * P * I);
 
         moe_act_kernel<<<dim3((kb_d + 7) / 8, PS), 256, 0, stream>>>
         (
-            cgu, (const int64_t*) sel.data_ptr(), P, (int) num_local,
+            cgu, (const int64_t*) sel.data_ptr(), P, T, (int) num_local,
             P64(d_tr), P64(d_suh), P64(d_svh), sh, b_d, s_d, xh2, xcs2, I
         );
 
-        launch(k_d, P, groups_d, kb_d, I, H, b_d, s_d, xh2, xcs2, cd, true);
+        launch(k_d, 1, 1, P, groups_d * est_entries(P), groups_d, kb_d, I, H, b_d, s_d, xh2, xcs2, cd);
         if (shared)
-            launch(k_sd, Ts, groups_d, kb_d, I, H, b_d + P, s_d + P,
-                   xh2 + (size_t) P * (I / 16) * 4, xcs2 + (size_t) P * kb_d, cd + (size_t) P * H, true);
+            launch(k_sd, T, rc_sd, 1, groups_d * rc_sd, groups_d, kb_d, I, H, b_d + P, s_d + P,
+                   xh2 + (size_t) P * (I / 16) * 4, xcs2 + (size_t) P * kb_d, cd + (size_t) P * H);
 
         moe_combine_kernel<<<dim3((H / 4 + 255) / 256, T), 256, 0, stream>>>
         (

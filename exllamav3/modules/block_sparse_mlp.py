@@ -29,6 +29,9 @@ TEMP_ROWS_GRAPH = 32
 # Batched reconstruct tier for the experts above the fused kernel's row capacity at prefill
 # (moe_batch_recon.py); EXL3_MOE_BATCH_RECON=0 restores the per-expert reconstruct loop
 BATCH_RECON = os.environ.get("EXL3_MOE_BATCH_RECON", "1") != "0"
+# Minimum expert row count to enter BatchReconLayer when no fused MoE kernel is present (ROCm):
+# collapsing 150 serial Python per-expert loops into ~9 strided-batched WMMA launches per layer
+RECON_MIN_ROWS_NOFUSED = int(os.environ.get("EXL3_MOE_RECON_MIN_ROWS", "2"))
 # Row tiles for the fused kernel: experts with more than MTILE_T1 rows run through a 32-row tile
 # instance, more than MTILE_T2 through a 64-row one (32 for the N = 256 shape), each its own
 # launch over its expert range (mul1 codebook only). EXL3_MOE_MTILE=0 keeps the single 16-row
@@ -1205,7 +1208,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                         fused_total = sum(c for c in expert_count_list[:num_ex] if 0 < c <= self.fused_rows)
                     recon = self._batch_recon_layer(y)
                     if recon is not None:
-                        lim = max(min_rows, TEMP_ROWS_GRAPH)
+                        lim = max(min_rows, TEMP_ROWS_GRAPH) if self.fused_mode_buffers is not None else RECON_MIN_ROWS_NOFUSED
                         heavy = [e for e in range(num_ex) if lim < expert_count_list[e] <= recon.max_rows]
                         if heavy:
                             from .moe_batch_recon import plan_groups
@@ -1415,6 +1418,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         if mb_yield is not None and cpu_pending is not None and rdna3_moe:
             mb_yield()
 
+        pre_norm_reduce = self.tp_reduce and (
+            self.routed_post_norm is not None or
+            (self.shared_experts is not None and self.shared_experts_post_norm is not None and not bc_sh_exp)
+        )
+
+        # Overlap fallback shared-expert compute (only depends on `x`) with CPU MoE worker before
+        # stalling on cpu_split_combine's `done` flag wait
+        sh_y = None
+        sh_z = None
+        if self.shared_experts and not bc_sh_exp and cpu_pending is not None and not pre_norm_reduce:
+            sh_y = self.shared_experts.forward(x, params)
+            if self.shared_experts_post_norm:
+                sh_y = self.shared_experts_post_norm.forward(sh_y, params)
+            if self.shared_gate and bsz > 32:
+                sh_z = self.shared_gate.forward(x, params)
+
         # CPU tail partial folds in before the post norms (nonlinear: they must see the
         # complete routed sum)
         final_hidden_states = self.cpu_split_combine(final_hidden_states, cpu_partial, cpu_pending, eshape)
@@ -1428,10 +1447,6 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # per-rank partials: reduce the routed and shared contributions separately before the
         # norms (Gemma4 MoE), after which every rank holds identical complete tensors and the
         # final reduction is skipped
-        pre_norm_reduce = self.tp_reduce and (
-            self.routed_post_norm is not None or
-            (self.shared_experts is not None and self.shared_experts_post_norm is not None and not bc_sh_exp)
-        )
         if pre_norm_reduce:
             self.tp_collect(
                 params["backend"],
@@ -1445,14 +1460,17 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # Shared experts
         if self.shared_experts and not bc_sh_exp:
-            y = self.shared_experts.forward(x, params)
-            if pre_norm_reduce:
-                self.tp_collect(params["backend"], y, True)
-            if self.shared_experts_post_norm:
-                y = self.shared_experts_post_norm.forward(y, params)
+            if sh_y is not None:
+                y = sh_y
+            else:
+                y = self.shared_experts.forward(x, params)
+                if pre_norm_reduce:
+                    self.tp_collect(params["backend"], y, True)
+                if self.shared_experts_post_norm:
+                    y = self.shared_experts_post_norm.forward(y, params)
             if self.shared_gate:
                 if bsz > 32:
-                    z = self.shared_gate.forward(x, params)
+                    z = sh_z if sh_z is not None else self.shared_gate.forward(x, params)
                     ext.add_sigmoid_gate(y, z, final_hidden_states)
                 else:
                     ext.add_sigmoid_gate_proj(y, x, final_hidden_states, self.shared_gate.inner.weight)

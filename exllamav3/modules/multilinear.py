@@ -111,19 +111,38 @@ class SlicedMultiLinear:
         self.had_src_list = torch.tensor(srcs, dtype = torch.int32, device = device)
         # CPU descriptor for the C++ graph builders: target, column offset, width, row stride, source
         self.meta = torch.tensor([targets, offsets, [self.width] * self.num_slices, strides, srcs], dtype = torch.int32)
+        self._c_ptrs_cache: dict[tuple[int, ...], tuple[torch.Tensor, torch.Tensor]] = {}
 
     def c_ptrs(self, outputs: list[torch.Tensor]) -> torch.Tensor:
-        """Per-slice output pointers: outputs[i] is linear i's contiguous (rows, out_features) output"""
+        """Per-slice output pointers: outputs[i] is linear i's contiguous (rows, out_features) output.
+        Cached by output base pointers and uploaded via pinned memory so decode/verify never
+        triggers synchronous pageable H2D copies (or ROCm KFD userptr stalls)."""
         assert len(outputs) == self.num_src
-        ptrs = []
-        for t, n0 in zip(self.slice_targets, self.slice_offsets):
-            o = outputs[t]
-            assert o.is_contiguous() and o.shape[-1] == self.linears[t].out_features
-            ptrs.append(o.data_ptr() + n0 * o.element_size())
-        return torch.tensor(ptrs, dtype = torch.long, device = self.device)
+        key = tuple(o.data_ptr() for o in outputs)
+        hit = self._c_ptrs_cache.get(key)
+        if hit is not None:
+            return hit[0]
+        for o, l in zip(outputs, self.linears):
+            assert o.is_contiguous() and o.shape[-1] == l.out_features
+        if len(self._c_ptrs_cache) >= 64:
+            self._c_ptrs_cache.clear()
+        ptrs = [
+            outputs[t].data_ptr() + n0 * outputs[t].element_size()
+            for t, n0 in zip(self.slice_targets, self.slice_offsets)
+        ]
+        if self.device.type == "cuda":
+            pin_t = torch.empty((self.num_slices,), dtype = torch.long, pin_memory = True)
+            pin_t.copy_(torch.tensor(ptrs, dtype = torch.long))
+            dev_t = torch.empty((self.num_slices,), dtype = torch.long, device = self.device)
+            dev_t.copy_(pin_t, non_blocking = True)
+        else:
+            pin_t = torch.tensor(ptrs, dtype = torch.long, device = self.device)
+            dev_t = pin_t
+        self._c_ptrs_cache[key] = (dev_t, pin_t)
+        return dev_t
 
     def q_cb(self):
         return self.mcg, self.mul1
 
     def unload(self):
-        pass
+        self._c_ptrs_cache.clear()

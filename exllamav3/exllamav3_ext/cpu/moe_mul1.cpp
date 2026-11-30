@@ -1727,6 +1727,9 @@ struct Pool
     {
         if (core_order.empty()) return;
         const int enc = core_order[idx % core_order.size()];
+        thread_local int tl_pinned_enc = -2;
+        if (tl_pinned_enc == enc) return;
+        tl_pinned_enc = enc;
 #ifdef __linux__
         cpu_set_t set;
         CPU_ZERO(&set);
@@ -1869,14 +1872,17 @@ struct ForwardCtx
     const at::Half* x;
     float* out;
     int m_total;
-    std::vector<Chunk> chunks;
+    const Chunk* chunks = nullptr;
+    int num_chunks = 0;
 
     // workspace, per chunk (pointers into the persistent per-thread arena below: fresh
     // allocations per call cost more in first-touch page faults than the small phases do work)
     float* tout_g;       // chunks x m x I (quant space, then transformed in place)
     float* tout_u;
     float* tout_d;       // chunks x m x H
-    std::vector<PreparedIn> prep_g, prep_u, prep_d;
+    PreparedIn* prep_g = nullptr;
+    PreparedIn* prep_u = nullptr;
+    PreparedIn* prep_d = nullptr;
 
     int phase = 0;
 };
@@ -1888,6 +1894,10 @@ struct ForwardArena
     std::vector<int32_t> splat_dup_g, splat_dup_u, splat_dup_d;
     std::vector<float> tout_g, tout_u, tout_d;
     std::vector<PreparedIn> prep_g, prep_u, prep_d;
+    std::vector<Chunk> chunks;
+    // Zero-malloc CSR expert grouping scratch
+    std::vector<int32_t> exp_head, exp_tail, hit_experts, assign_next, assign_tok;
+    std::vector<float> assign_wt;
 
     static ForwardArena& get()
     {
@@ -1897,11 +1907,11 @@ struct ForwardArena
 };
 
 M1_TARGET_AVX2
-void transform_out_avx2(const MoeCpuMatrix& mat, float* tout, int m)
+void transform_out_range_avx2(const MoeCpuMatrix& mat, float* tout, int m, int col0, int col1)
 {
     const __m256 hs = _mm256_set1_ps(HAD_SCALE);
     for (int r = 0; r < m; ++r)
-        for (int block = 0; block < mat.n; block += 128)
+        for (int block = col0; block < col1; block += 128)
         {
             float* v = tout + static_cast<size_t>(r) * mat.n + block;
             hadamard_128_avx2(v);
@@ -1919,12 +1929,13 @@ void transform_out_avx2(const MoeCpuMatrix& mat, float* tout, int m)
         }
 }
 
-void transform_out(const MoeCpuMatrix& mat, float* tout, int m)
+void transform_out_range(const MoeCpuMatrix& mat, float* tout, int m, int col0, int col1)
 {
-    if (g_isa != Isa::Scalar) { transform_out_avx2(mat, tout, m); return; }
+    if (col0 >= col1) return;
+    if (g_isa != Isa::Scalar) { transform_out_range_avx2(mat, tout, m, col0, col1); return; }
 
     for (int r = 0; r < m; ++r)
-        for (int block = 0; block < mat.n; block += 128)
+        for (int block = col0; block < col1; block += 128)
         {
             float* v = tout + static_cast<size_t>(r) * mat.n + block;
             hadamard_128(v);
@@ -1936,6 +1947,80 @@ void transform_out(const MoeCpuMatrix& mat, float* tout, int m)
                 for (int i = 0; i < 128; ++i)
                     v[i] *= HAD_SCALE * half_to_float(mat.svh[block + i]);
         }
+}
+
+M1_TARGET_AVX2
+void silu_mul_clamp_avx2(float* g, const float* u, size_t count, float lim)
+{
+    const __m256 vzero     = _mm256_setzero_ps();
+    const __m256 vone      = _mm256_set1_ps(1.0f);
+    const __m256 vlim      = _mm256_set1_ps(lim);
+    const __m256 vnlim     = _mm256_set1_ps(-lim);
+    const __m256 v_lo      = _mm256_set1_ps(-87.3f);
+    const __m256 v_hi      = _mm256_set1_ps(88.0f);
+    const __m256 v_cut     = _mm256_set1_ps(-88.0f);
+    const __m256 vlog2e    = _mm256_set1_ps(1.44269504088896341f);
+    const __m256 vnln2_hi  = _mm256_set1_ps(-0.693145751953125f);
+    const __m256 vnln2_lo  = _mm256_set1_ps(-1.428606765330187e-06f);
+    const __m256 vp0       = _mm256_set1_ps(1.9875691500e-4f);
+    const __m256 vp1       = _mm256_set1_ps(1.3981999507e-3f);
+    const __m256 vp2       = _mm256_set1_ps(8.3334519073e-3f);
+    const __m256 vp3       = _mm256_set1_ps(4.1665795894e-2f);
+    const __m256 vp4       = _mm256_set1_ps(1.6666665459e-1f);
+    const __m256 vp5       = _mm256_set1_ps(5.0000001201e-1f);
+    const __m256i vc127    = _mm256_set1_epi32(127);
+
+    size_t i = 0;
+    for (; i + 8 <= count; i += 8)
+    {
+        const __m256 gv = _mm256_loadu_ps(g + i);
+        const __m256 uv = _mm256_min_ps(_mm256_max_ps(_mm256_loadu_ps(u + i), vnlim), vlim);
+        const __m256 x  = _mm256_min_ps(_mm256_max_ps(_mm256_sub_ps(vzero, gv), v_lo), v_hi);
+        const __m256 n  = _mm256_round_ps(_mm256_mul_ps(x, vlog2e), _MM_FROUND_TO_NEAREST_INT | _MM_FROUND_NO_EXC);
+        __m256 r        = _mm256_fmadd_ps(n, vnln2_hi, x);
+        r               = _mm256_fmadd_ps(n, vnln2_lo, r);
+        __m256 p        = _mm256_fmadd_ps(vp0, r, vp1);
+        p               = _mm256_fmadd_ps(p, r, vp2);
+        p               = _mm256_fmadd_ps(p, r, vp3);
+        p               = _mm256_fmadd_ps(p, r, vp4);
+        p               = _mm256_fmadd_ps(p, r, vp5);
+        p               = _mm256_fmadd_ps(p, _mm256_mul_ps(r, r), r);
+        p               = _mm256_add_ps(p, vone);
+        const __m256 pow2n = _mm256_castsi256_ps(_mm256_slli_epi32(_mm256_add_epi32(_mm256_cvtps_epi32(n), vc127), 23));
+        const __m256 ex = _mm256_mul_ps(p, pow2n);
+        __m256 av       = _mm256_div_ps(gv, _mm256_add_ps(vone, ex));
+        av              = _mm256_blendv_ps(av, vzero, _mm256_cmp_ps(gv, v_cut, _CMP_LT_OQ));
+        av              = _mm256_min_ps(av, vlim);
+        _mm256_storeu_ps(g + i, _mm256_mul_ps(av, uv));
+    }
+    for (; i < count; ++i)
+    {
+        const float gv = g[i];
+        const float av = std::min(gv / (1.0f + std::exp(-gv)), lim);
+        g[i] = av * std::clamp(u[i], -lim, lim);
+    }
+}
+
+M1_TARGET_AVX2
+void fmadd_weighted_avx2(float* dst, const float* src, float w, int c0, int c1)
+{
+    const __m256 vw = _mm256_set1_ps(w);
+    int col = c0;
+    for (; col + 8 <= c1; col += 8)
+    {
+        const __m256 vd = _mm256_loadu_ps(dst + col);
+        const __m256 vs = _mm256_loadu_ps(src + col);
+        _mm256_storeu_ps(dst + col, _mm256_fmadd_ps(vw, vs, vd));
+    }
+    for (; col < c1; ++col)
+        dst[col] += w * src[col];
+}
+
+inline void fmadd_weighted_range(float* dst, const float* src, float w, int c0, int c1)
+{
+    if (g_isa != Isa::Scalar) { fmadd_weighted_avx2(dst, src, w, c0, c1); return; }
+    for (int col = c0; col < c1; ++col)
+        dst[col] += w * src[col];
 }
 
 
@@ -1969,7 +2054,7 @@ void forward_phase(void* vctx, int worker, int num_workers)
 {
     ForwardCtx& c = *static_cast<ForwardCtx*>(vctx);
     const MoeCpuLayer& L = *c.layer;
-    const int nc = static_cast<int>(c.chunks.size());
+    const int nc = c.num_chunks;
     const int H = L.hidden_size;
     const int I = L.interm_size;
 
@@ -1992,7 +2077,8 @@ void forward_phase(void* vctx, int worker, int num_workers)
 
         case 1:
         {
-            // Gate + up GEMVs (see assign_gemvs)
+            // Gate + up GEMVs + L1-hot output 128-point Hadamard transform over [t0*16, t1*16)
+            // (assign_gemvs always splits in 8-tile = 128-column groups)
             const int gu = L.gates.empty() ? 1 : 2;
             assign_gemvs(worker, num_workers, nc * gu, I / 16, [&](int j, int t0, int t1)
             {
@@ -2002,39 +2088,35 @@ void forward_phase(void* vctx, int worker, int num_workers)
                 const PreparedIn& p = (up ? c.prep_u : c.prep_g)[j / gu];
                 float* tout = (up ? c.tout_u : c.tout_g) + static_cast<size_t>(j / gu) * MAX_M * I;
                 run_tiles(mat, p, tout, ch.m, t0, t1);
+                transform_out_range(mat, tout, ch.m, t0 * 16, t1 * 16);
             });
             break;
         }
 
         case 2:
         {
-            // Output transform for gate/up, activation, prepare down input; per chunk. Gated: act(g)
-            // * u accumulated into g; gateless: relu2 applied to u in place
+            // Activation + prepare down input per chunk (gate/up output transforms already completed
+            // L1-hot in Phase 1). Gated: act(g) * u into g; gateless: relu2 applied to u in place
             const bool gated = !L.gates.empty();
             for (int j = worker; j < nc; j += num_workers) {
                 const Chunk& ch = c.chunks[j];
                 float* g = c.tout_g + static_cast<size_t>(j) * MAX_M * I;
                 float* u = c.tout_u + static_cast<size_t>(j) * MAX_M * I;
-                if (gated) transform_out(L.gates[ch.expert], g, ch.m);
-                transform_out(L.ups[ch.expert], u, ch.m);
                 const size_t count = static_cast<size_t>(ch.m) * I;
                 float* a = gated ? g : u;
-                // Nonzero act_limit clamps the up path symmetrically and the activated gate
-                // from above, BEFORE the multiply (matching the GPU act_mul kernels). DS4
-                // ships swiglu_limit = 10 with plain silu: hidden states deep into a long
-                // context push |u| into the thousands, and skipping the clamp here made
-                // offloaded experts diverge arbitrarily far from their GPU-resident twins
-                // No limit is FLT_MAX, not infinity: -Ofast implies -ffinite-math-only, under which
-                // clang folds min/clamp against an infinite bound to zero (all-zero expert output)
+                // No limit is FLT_MAX, not infinity: -Ofast implies -ffinite-math-only
                 const float lim = L.act_limit != 0.0f
                     ? L.act_limit : std::numeric_limits<float>::max();
                 switch (L.activation) {
                     case 0:
-                        for (size_t i = 0; i < count; ++i) {
-                            const float gv = g[i];
-                            const float av = std::min(gv / (1.0f + std::exp(-gv)), lim);
-                            g[i] = av * std::clamp(u[i], -lim, lim);
-                        }
+                        if (g_isa != Isa::Scalar)
+                            silu_mul_clamp_avx2(g, u, count, lim);
+                        else
+                            for (size_t i = 0; i < count; ++i) {
+                                const float gv = g[i];
+                                const float av = std::min(gv / (1.0f + std::exp(-gv)), lim);
+                                g[i] = av * std::clamp(u[i], -lim, lim);
+                            }
                         break;
                     case 1:
                         for (size_t i = 0; i < count; ++i) {
@@ -2045,12 +2127,10 @@ void forward_phase(void* vctx, int worker, int num_workers)
                         }
                         break;
                     case 3: {
-                        // gpt-oss clamped swiglu: g = min(g, limit); a = (clamp(u, -l, l) + 1) * g *
-                        // sigmoid(1.702 * g)
-                        const float lim = L.act_limit;
+                        const float lim_oai = L.act_limit;
                         for (size_t i = 0; i < count; ++i) {
-                            const float gv = std::min(g[i], lim);
-                            const float uv = std::clamp(u[i], -lim, lim);
+                            const float gv = std::min(g[i], lim_oai);
+                            const float uv = std::clamp(u[i], -lim_oai, lim_oai);
                             g[i] = (uv + 1.0f) * gv / (1.0f + std::exp(-1.702f * gv));
                         }
                         break;
@@ -2070,40 +2150,43 @@ void forward_phase(void* vctx, int worker, int num_workers)
 
         case 3:
         {
-            // Down GEMVs
+            // Down GEMVs + L1-hot output Hadamard transform (eliminates old Phase 4 barrier!).
+            // When nc == 1, each worker owns disjoint columns [t0*16, t1*16) of the sole chunk, so
+            // accumulate directly into c.out here too (eliminating Phase 4/5 barrier as well!).
             assign_gemvs(worker, num_workers, nc, H / 16, [&](int j, int t0, int t1)
             {
                 const Chunk& ch = c.chunks[j];
                 float* tout = c.tout_d + static_cast<size_t>(j) * MAX_M * H;
                 run_tiles(L.downs[ch.expert], c.prep_d[j], tout, ch.m, t0, t1);
+                const int col0 = t0 * 16, col1 = t1 * 16;
+                transform_out_range(L.downs[ch.expert], tout, ch.m, col0, col1);
+                if (nc == 1 && col0 < col1)
+                {
+                    for (int r = 0; r < ch.m; ++r)
+                    {
+                        float* dst = c.out + static_cast<size_t>(ch.token[r]) * H;
+                        const float* src = tout + static_cast<size_t>(r) * H;
+                        fmadd_weighted_range(dst, src, ch.weight[r], col0, col1);
+                    }
+                }
             });
             break;
         }
 
         case 4:
         {
-            // Down output transform (per chunk), then weighted accumulate into out, partitioned
-            // over hidden columns so overlapping token rows are race-free
-            for (int j = worker; j < nc; j += num_workers) {
-                const Chunk& ch = c.chunks[j];
-                transform_out(L.downs[ch.expert], c.tout_d + static_cast<size_t>(j) * MAX_M * H, ch.m);
-            }
-            break;
-        }
-
-        case 5:
-        {
+            // Weighted accumulate into out (only needed when nc > 1), partitioned over hidden
+            // columns so overlapping token rows are race-free
             const int c0 = H * worker / num_workers;
             const int c1 = H * (worker + 1) / num_workers;
+            if (c0 >= c1) break;
             for (int j = 0; j < nc; ++j) {
                 const Chunk& ch = c.chunks[j];
                 const float* d = c.tout_d + static_cast<size_t>(j) * MAX_M * H;
                 for (int r = 0; r < ch.m; ++r) {
                     float* dst = c.out + static_cast<size_t>(ch.token[r]) * H;
                     const float* src = d + static_cast<size_t>(r) * H;
-                    const float w = ch.weight[r];
-                    for (int col = c0; col < c1; ++col)
-                        dst[col] += w * src[col];
+                    fmadd_weighted_range(dst, src, ch.weight[r], c0, c1);
                 }
             }
             break;
@@ -2348,39 +2431,81 @@ void exl3_moe_cpu_forward_raw(
     ctx.m_total = m_total;
     std::memset(ctx.out, 0, static_cast<size_t>(m_total) * layer->hidden_size * sizeof(float));
 
-    // Group token assignments by expert, then split into chunks of MAX_M rows
-    std::vector<std::vector<std::pair<int, float>>> per_expert(layer->num_experts);
+    ForwardArena& ar = ForwardArena::get();
+    auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
+
+    // Zero-malloc CSR grouping of token assignments by expert (preserves exact expert order
+    // e = 0..num_experts-1 and within-expert token order t = 0..m_total-1, j = 0..top_k-1)
+    const size_t max_assign = static_cast<size_t>(m_total) * std::max(top_k, 1);
+    if (ar.exp_head.size() < static_cast<size_t>(layer->num_experts))
+    {
+        ar.exp_head.assign(layer->num_experts, -1);
+        ar.exp_tail.assign(layer->num_experts, -1);
+    }
+    grow(ar.hit_experts, std::min<size_t>(max_assign, static_cast<size_t>(layer->num_experts)));
+    grow(ar.assign_next, max_assign);
+    grow(ar.assign_tok, max_assign);
+    grow(ar.assign_wt, max_assign);
+
+    int n_hits = 0;
+    int n_assign = 0;
     for (int t = 0; t < m_total; ++t)
+    {
         for (int j = 0; j < top_k; ++j)
         {
             const int32_t e = sel[static_cast<size_t>(t) * top_k + j];
             if (e >= 0 && e < layer->num_experts)
-                per_expert[e].emplace_back(t, half_to_float(wts[static_cast<size_t>(t) * top_k + j]));
-        }
-    for (int e = 0; e < layer->num_experts; ++e)
-    {
-        auto& lst = per_expert[e];
-        for (size_t i = 0; i < lst.size(); i += MAX_M)
-        {
-            Chunk ch;
-            ch.expert = e;
-            ch.m = static_cast<int>(std::min<size_t>(MAX_M, lst.size() - i));
-            for (int r = 0; r < ch.m; ++r)
             {
-                ch.token[r] = lst[i + r].first;
-                ch.weight[r] = lst[i + r].second;
+                const int idx = n_assign++;
+                ar.assign_tok[idx] = t;
+                ar.assign_wt[idx] = half_to_float(wts[static_cast<size_t>(t) * top_k + j]);
+                ar.assign_next[idx] = -1;
+                if (ar.exp_head[e] < 0)
+                {
+                    ar.exp_head[e] = ar.exp_tail[e] = idx;
+                    ar.hit_experts[n_hits++] = e;
+                }
+                else
+                {
+                    ar.assign_next[ar.exp_tail[e]] = idx;
+                    ar.exp_tail[e] = idx;
+                }
             }
-            ctx.chunks.push_back(ch);
         }
     }
-    const int nc = static_cast<int>(ctx.chunks.size());
-    if (!nc) return;
+    if (!n_hits) return;
+
+    if (n_hits > 1)
+        std::sort(ar.hit_experts.begin(), ar.hit_experts.begin() + n_hits);
+
+    grow(ar.chunks, static_cast<size_t>(n_assign));
+    int nc = 0;
+    for (int hi = 0; hi < n_hits; ++hi)
+    {
+        const int e = ar.hit_experts[hi];
+        int cur = ar.exp_head[e];
+        ar.exp_head[e] = ar.exp_tail[e] = -1;
+        while (cur >= 0)
+        {
+            Chunk& ch = ar.chunks[nc++];
+            ch.expert = e;
+            int r = 0;
+            while (cur >= 0 && r < MAX_M)
+            {
+                ch.token[r] = ar.assign_tok[cur];
+                ch.weight[r] = ar.assign_wt[cur];
+                ++r;
+                cur = ar.assign_next[cur];
+            }
+            ch.m = r;
+        }
+    }
+    ctx.chunks = ar.chunks.data();
+    ctx.num_chunks = nc;
 
     // Workspace: persistent per-thread arena, grown but never shrunk
     const int H = layer->hidden_size;
     const int I = layer->interm_size;
-    ForwardArena& ar = ForwardArena::get();
-    auto grow = [](auto& v, size_t n) { if (v.size() < n) v.resize(n); };
     grow(ar.tin_g, static_cast<size_t>(nc) * MAX_M * H);
     grow(ar.tin_u, static_cast<size_t>(nc) * MAX_M * H);
     grow(ar.tin_d, static_cast<size_t>(nc) * MAX_M * I);
@@ -2397,7 +2522,9 @@ void exl3_moe_cpu_forward_raw(
     ctx.tout_g = ar.tout_g.data();
     ctx.tout_u = ar.tout_u.data();
     ctx.tout_d = ar.tout_d.data();
-    ctx.prep_g = ar.prep_g; ctx.prep_u = ar.prep_u; ctx.prep_d = ar.prep_d;
+    ctx.prep_g = ar.prep_g.data();
+    ctx.prep_u = ar.prep_u.data();
+    ctx.prep_d = ar.prep_d.data();
     for (int j = 0; j < nc; ++j)
     {
         ctx.prep_g[j] = { ar.tin_g.data() + static_cast<size_t>(j) * MAX_M * H,
@@ -2425,10 +2552,11 @@ void exl3_moe_cpu_forward_raw(
     // Per-phase wall time, reported every 512 jobs; enabled once at worker startup via
     // exl3_moe_cpu_set_prof (MoeCpuTuning.cpu_prof in moe_cpu_host.py, EXL3_MOE_CPU_PROF env)
     const bool prof = g_prof_enabled.load(std::memory_order_relaxed);
-    static double phase_us[6] = {};
+    static double phase_us[5] = {};
     static long prof_jobs = 0;
 
-    for (int phase = 0; phase <= 5; ++phase) {
+    const int last_phase = (nc == 1) ? 3 : 4;
+    for (int phase = 0; phase <= last_phase; ++phase) {
         ctx.phase = phase;
         if (prof)
         {
@@ -2443,10 +2571,10 @@ void exl3_moe_cpu_forward_raw(
     }
     if (prof && ++prof_jobs % 512 == 0)
     {
-        printf(" -- moe_cpu prof (%ld jobs, us/job): prep_gu %.1f | gemv_gu %.1f | act+prep_d %.1f"
-               " | gemv_d %.1f | tf_d %.1f | accum %.1f\n",
+        printf(" -- moe_cpu prof (%ld jobs, us/job): prep_gu %.1f | gemv+tf_gu %.1f | act+prep_d %.1f"
+               " | gemv+tf_d %.1f | accum %.1f\n",
                prof_jobs, phase_us[0] / prof_jobs, phase_us[1] / prof_jobs, phase_us[2] / prof_jobs,
-               phase_us[3] / prof_jobs, phase_us[4] / prof_jobs, phase_us[5] / prof_jobs);
+               phase_us[3] / prof_jobs, phase_us[4] / prof_jobs);
         fflush(stdout);
     }
 }
@@ -2467,24 +2595,34 @@ void exl3_moe_cpu_forward
     const int m_total = static_cast<int>(x.size(0));
     const int top_k = static_cast<int>(selected.size(-1));
 
-    // Raw path takes int32 selection
-    std::vector<int32_t> sel32(static_cast<size_t>(m_total) * top_k);
-    if (selected.scalar_type() == at::kLong)
+    const int32_t* sel_ptr = nullptr;
+    std::vector<int32_t> sel32;
+    if (selected.scalar_type() == at::kInt && selected.is_contiguous())
     {
-        const int64_t* s = selected.data_ptr<int64_t>();
+        sel_ptr = selected.data_ptr<int32_t>();
+    }
+    else if (selected.scalar_type() == at::kLong)
+    {
+        at::Tensor sc = selected.contiguous();
+        sel32.resize(static_cast<size_t>(m_total) * top_k);
+        const int64_t* s = sc.data_ptr<int64_t>();
         for (size_t i = 0; i < sel32.size(); ++i) sel32[i] = static_cast<int32_t>(s[i]);
+        sel_ptr = sel32.data();
     }
     else
     {
         TORCH_CHECK(selected.scalar_type() == at::kInt, "selected must be int32 or int64");
-        std::memcpy(sel32.data(), selected.data_ptr<int32_t>(), sel32.size() * 4);
+        at::Tensor sc = selected.contiguous();
+        sel_ptr = sc.data_ptr<int32_t>();
+        sel32.assign(sel_ptr, sel_ptr + static_cast<size_t>(m_total) * top_k);
+        sel_ptr = sel32.data();
     }
 
     exl3_moe_cpu_forward_raw
     (
         handle,
         reinterpret_cast<const at::Half*>(x.data_ptr()),
-        sel32.data(),
+        sel_ptr,
         reinterpret_cast<const at::Half*>(weights.data_ptr()),
         out.data_ptr<float>(),
         m_total, top_k,

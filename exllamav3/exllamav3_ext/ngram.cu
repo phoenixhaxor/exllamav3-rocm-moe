@@ -7,6 +7,8 @@
 #include <unistd.h>
 #endif
 #include <algorithm>
+#include <cstdlib>
+#include <cstring>
 #include <thread>
 #include <vector>
 #include <mutex>
@@ -77,20 +79,24 @@ int64_t ngram_hash_cpu
     py::gil_scoped_release release;
 
     struct HK { int64_t hash; int64_t idx; };
-    std::vector<HK> hk((size_t) n);
+    static thread_local std::vector<HK> tl_hk;
+    if (tl_hk.size() < (size_t) n) tl_hk.resize((size_t) n);
+    HK* hk = tl_hk.data();
+
+    // Only an eos within (ngram_size - 1) steps before `ctx` can affect p >= ctx
+    const int64_t p_scan_start = std::max<int64_t>(0, ctx - (ngram_size - 1));
 
     for (int64_t b = 0; b < bsz; ++b)
     {
         const int64_t* row = idp + b * T;
-        int64_t prev_eos = -1;   // last eos position strictly before p
-        for (int64_t p = 0; p < T; ++p)
+        int64_t prev_eos = -1;   // last eos position strictly before p (within active window)
+        for (int64_t p = p_scan_start; p < T; ++p)
         {
             if (p > 0 && row[p - 1] == eos_token) prev_eos = p - 1;
             if (p >= ctx)
             {
                 int64_t seg_start = prev_eos + 1;
                 uint64_t mixed = (uint64_t) row[p] * (uint64_t) mult[0];
-                int64_t* out = inv_p + (b * seq_len + (p - ctx)) * H;
                 for (int64_t s = 1; s < ngram_size; ++s)
                 {
                     int64_t src = (p - s >= seg_start && p - s >= 0) ? row[p - s] : eos_token;
@@ -102,26 +108,26 @@ int64_t ngram_hash_cpu
                         if (m < 0) m += szs[h];
                         int64_t idx = (b * seq_len + (p - ctx)) * H + h;
                         hk[(size_t) idx] = { m + offs[h], idx };
-                        (void) out;
                     }
                 }
             }
         }
     }
 
-    std::sort(hk.begin(), hk.end(), [](const HK& a, const HK& b) { return a.hash < b.hash; });
+    std::sort(hk, hk + n, [](const HK& a, const HK& b) { return a.hash < b.hash; });
 
     int64_t u = -1;
     int64_t last = -1;
+    int64_t cur_h = 0;
     for (int64_t i = 0; i < n; ++i)
     {
         if (u < 0 || hk[(size_t) i].hash != last)
         {
             last = hk[(size_t) i].hash;
             uids_p[++u] = last;
-            // hash head: the offsets are ascending starts of disjoint per-head ranges
-            int64_t h = (int64_t) (std::upper_bound(offs, offs + H, last) - offs) - 1;
-            heads_p[u] = (int32_t) h;
+            // hash head: offsets are ascending starts of disjoint per-head ranges, and `last` is sorted ascending
+            while (cur_h + 1 < H && offs[cur_h + 1] <= last) ++cur_h;
+            heads_p[u] = (int32_t) cur_h;
         }
         inv_p[hk[(size_t) i].idx] = u;
     }
@@ -141,6 +147,127 @@ int64_t ngram_hash_cpu
 namespace
 {
 
+// 64-shard 4-way set-associative C++ RAM row cache for disk-streamed n-gram embeddings
+// (EXL3_NGRAM_CACHE_MB, default 512 MB on Linux; 0 disables). Packs ~4.2M hot 102-byte rows into
+// 512 MB (~40x denser than 4 KB OS page-cache pages, immune to RAM eviction pressure).
+struct NGramRowCache
+{
+    static constexpr int SHARDS = 64;
+    static constexpr int WAYS = 4;
+
+    struct alignas(64) Shard
+    {
+        std::mutex mx;
+        uint64_t set_mask = 0;
+        int row_bytes = 0;
+        std::vector<uint64_t> tags;     // [num_sets * WAYS], ~0ull = empty
+        std::vector<uint8_t> clock;     // [num_sets] replacement hand (0..3)
+        std::vector<uint8_t> data;      // [num_sets * WAYS * row_bytes]
+    };
+
+    Shard shards[SHARDS];
+    std::mutex init_mx;
+    std::atomic<int> configured_rb { -1 };   // -1: uninit, 0: disabled, >0: active row_bytes
+
+    static inline uint64_t make_key(int fd, int64_t byte_offset)
+    {
+        return (static_cast<uint64_t>(static_cast<uint32_t>(fd)) << 48) ^ static_cast<uint64_t>(byte_offset);
+    }
+
+    static inline uint64_t mix64(uint64_t k)
+    {
+        k ^= k >> 33;
+        k *= 0xff51afd7ed558ccdull;
+        k ^= k >> 33;
+        k *= 0xc4ceb9fe1a85ec53ull;
+        k ^= k >> 33;
+        return k;
+    }
+
+    bool ensure(int row_bytes)
+    {
+        int cur = configured_rb.load(std::memory_order_acquire);
+        if (cur >= 0) return cur == row_bytes && cur > 0;
+
+        std::lock_guard<std::mutex> lk(init_mx);
+        cur = configured_rb.load(std::memory_order_relaxed);
+        if (cur >= 0) return cur == row_bytes && cur > 0;
+
+        const char* env = std::getenv("EXL3_NGRAM_CACHE_MB");
+        const long mb = env ? std::atol(env) : 512L;
+        if (mb <= 0 || row_bytes <= 0 || row_bytes > 1024)
+        {
+            configured_rb.store(0, std::memory_order_release);
+            return false;
+        }
+        const size_t budget = static_cast<size_t>(mb) << 20;
+        const size_t bytes_per_set = WAYS * (sizeof(uint64_t) + static_cast<size_t>(row_bytes)) + 1;
+        size_t sets_per_shard = budget / (SHARDS * bytes_per_set);
+        size_t pow2 = 1;
+        while ((pow2 << 1) <= sets_per_shard) pow2 <<= 1;
+        if (pow2 < 64)
+        {
+            configured_rb.store(0, std::memory_order_release);
+            return false;
+        }
+        for (int s = 0; s < SHARDS; ++s)
+        {
+            Shard& sh = shards[s];
+            sh.set_mask = pow2 - 1;
+            sh.row_bytes = row_bytes;
+            sh.tags.assign(pow2 * WAYS, ~0ull);
+            sh.clock.assign(pow2, 0);
+            sh.data.resize(pow2 * WAYS * static_cast<size_t>(row_bytes));
+        }
+        configured_rb.store(row_bytes, std::memory_order_release);
+        return true;
+    }
+
+    bool lookup(int fd, int64_t byte_offset, int row_bytes, uint8_t* dst)
+    {
+        const uint64_t key = make_key(fd, byte_offset);
+        const uint64_t h = mix64(key);
+        Shard& sh = shards[h & (SHARDS - 1)];
+        const size_t set = static_cast<size_t>((h >> 6) & sh.set_mask);
+        const size_t base = set * WAYS;
+        std::lock_guard<std::mutex> lk(sh.mx);
+        for (size_t w = 0; w < WAYS; ++w)
+        {
+            if (sh.tags[base + w] == key)
+            {
+                std::memcpy(dst, sh.data.data() + (base + w) * static_cast<size_t>(row_bytes), static_cast<size_t>(row_bytes));
+                sh.clock[set] = static_cast<uint8_t>((w + 1) & (WAYS - 1));
+                return true;
+            }
+        }
+        return false;
+    }
+
+    void insert(int fd, int64_t byte_offset, int row_bytes, const uint8_t* src)
+    {
+        const uint64_t key = make_key(fd, byte_offset);
+        const uint64_t h = mix64(key);
+        Shard& sh = shards[h & (SHARDS - 1)];
+        const size_t set = static_cast<size_t>((h >> 6) & sh.set_mask);
+        const size_t base = set * WAYS;
+        std::lock_guard<std::mutex> lk(sh.mx);
+        for (size_t w = 0; w < WAYS; ++w)
+        {
+            if (sh.tags[base + w] == key) return;
+        }
+        const size_t victim = sh.clock[set] & (WAYS - 1);
+        sh.clock[set] = static_cast<uint8_t>((victim + 1) & (WAYS - 1));
+        sh.tags[base + victim] = key;
+        std::memcpy(sh.data.data() + (base + victim) * static_cast<size_t>(row_bytes), src, static_cast<size_t>(row_bytes));
+    }
+};
+
+NGramRowCache* ngram_row_cache()
+{
+    static NGramRowCache* c = new NGramRowCache();   // intentionally leaked like GatherPool
+    return c;
+}
+
 struct GatherCtx
 {
     int fd;
@@ -149,6 +276,7 @@ struct GatherCtx
     int64_t uid_base;
     const int64_t* up;
     uint8_t* op;
+    NGramRowCache* cache;
     std::atomic<bool> failed { false };
 };
 
@@ -166,21 +294,41 @@ struct GatherPool
 
     static void read_span(GatherCtx* c, int64_t i0, int64_t i1)
     {
+        const int rb = static_cast<int>(c->row_bytes);
         int64_t i = i0;
         while (i < i1)
         {
-            // coalesce a run of consecutive rows into one read
+            const int64_t off_i = c->base_offset + (c->up[i] - c->uid_base) * c->row_bytes;
+            if (c->cache && c->cache->lookup(c->fd, off_i, rb, c->op + i * c->row_bytes))
+            {
+                ++i;
+                continue;
+            }
+            // Coalesce consecutive rows that also miss the row cache into a single pread
             int64_t j = i + 1;
-            while (j < i1 && c->up[j] == c->up[j - 1] + 1) ++j;
-            int64_t off = c->base_offset + (c->up[i] - c->uid_base) * c->row_bytes;
-            int64_t nbytes = (j - i) * c->row_bytes;
+            while (j < i1 && c->up[j] == c->up[j - 1] + 1)
+            {
+                const int64_t off_j = c->base_offset + (c->up[j] - c->uid_base) * c->row_bytes;
+                if (c->cache && c->cache->lookup(c->fd, off_j, rb, c->op + j * c->row_bytes))
+                    break;
+                ++j;
+            }
+            const int64_t nbytes = (j - i) * c->row_bytes;
             int64_t pos = 0;
             while (pos < nbytes)
             {
                 ssize_t got = pread(c->fd, c->op + i * c->row_bytes + pos,
-                                    (size_t) (nbytes - pos), (off_t) (off + pos));
+                                    (size_t) (nbytes - pos), (off_t) (off_i + pos));
                 if (got <= 0) { c->failed.store(true); return; }
                 pos += got;
+            }
+            if (c->cache)
+            {
+                for (int64_t k = i; k < j; ++k)
+                {
+                    const int64_t off_k = c->base_offset + (c->up[k] - c->uid_base) * c->row_bytes;
+                    c->cache->insert(c->fd, off_k, rb, c->op + k * c->row_bytes);
+                }
             }
             i = j;
         }
@@ -209,7 +357,10 @@ struct GatherPool
         if (!started)
         {
             started = true;
-            int n = (int) std::min(32u, std::max(4u, std::thread::hardware_concurrency()));
+            // Cap default gather threads to 8 (saturates NVMe QD without preempting pinned CPU MoE cores)
+            const char* env_t = std::getenv("EXL3_NGRAM_THREADS");
+            int n = env_t ? std::max(1, std::atoi(env_t))
+                          : (int) std::min(8u, std::max(4u, std::thread::hardware_concurrency() / 4));
             for (int i = 0; i < n; ++i)
                 std::thread(&GatherPool::worker, this).detach();
         }
@@ -218,9 +369,6 @@ struct GatherPool
         next = 0;
         pending = tasks.size();
         cv_work.notify_all();
-        // The caller drains the queue too: page-cache-warm gathers (~us per read) then finish
-        // in-line instead of stalling ~100us on worker wake/sleep latency, while cold gathers
-        // still fan out across whichever workers wake in time
         while (next < tasks.size())
         {
             auto span = tasks[next++];
@@ -266,7 +414,34 @@ void ngram_gather_cpu
 
     py::gil_scoped_release release;
 
-    GatherCtx ctx { (int) fd, base_offset, row_bytes, uid_base, up, op };
+    NGramRowCache* cache = ngram_row_cache();
+    const bool use_cache = cache->ensure((int) row_bytes);
+
+    // Decode-sized gathers (U <= 64): probe the in-RAM row cache inline first so warm tokens
+    // finish in ~1 us with zero condvar / thread-pool wakeups
+    if (use_cache && U <= 64)
+    {
+        static thread_local int64_t miss_idx[64];
+        int n_miss = 0;
+        for (int64_t i = 0; i < U; ++i)
+        {
+            const int64_t off_i = base_offset + (up[i] - uid_base) * row_bytes;
+            if (!cache->lookup((int) fd, off_i, (int) row_bytes, op + i * row_bytes))
+                miss_idx[n_miss++] = i;
+        }
+        if (n_miss == 0) return;
+        if (n_miss == 1)
+        {
+            const int64_t i = miss_idx[0];
+            GatherCtx ctx { (int) fd, base_offset, row_bytes, uid_base, up, op, nullptr };
+            GatherPool::read_span(&ctx, i, i + 1);
+            TORCH_CHECK(!ctx.failed.load(), "ngram_gather_cpu: short read");
+            cache->insert((int) fd, base_offset + (up[i] - uid_base) * row_bytes, (int) row_bytes, op + i * row_bytes);
+            return;
+        }
+    }
+
+    GatherCtx ctx { (int) fd, base_offset, row_bytes, uid_base, up, op, use_cache ? cache : nullptr };
 
     // Coalesce consecutive rows into runs
     std::vector<std::pair<int64_t, int64_t>> runs;   // (first index, count)

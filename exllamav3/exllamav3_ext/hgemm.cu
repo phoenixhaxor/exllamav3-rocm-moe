@@ -1,5 +1,6 @@
 #include <cuda_fp16.h>
 #include "hgemm.cuh"
+#include "rdna3_wmma.cuh"
 #include <ATen/ATen.h>
 #include <c10/cuda/CUDAGuard.h>
 #include <ATen/cuda/CUDAContext.h>
@@ -87,6 +88,11 @@ void hgemm_gr
 )
 {
     cudaStream_t stream = graph ? graph->capture_stream : at::cuda::getCurrentCUDAStream().stream();
+    #ifdef __HIP_PLATFORM_AMD__
+        // Native RDNA3 Wave32 WMMA matrix-core kernel with true IEEE fp32 accumulation & direct fp32 output
+        // (avoids both rocBLAS's ~16 TFLOPS non-WMMA fp32-output cliff and fp16-truncation intermediate copies)
+        if (rdna3_wmma_gemm_try(a, b, c, stream)) return;
+    #endif
     hgemm_gemmex_impl(a, b, c, stream);
 
     if (graph) graph->need_cublas = true;
@@ -99,9 +105,10 @@ void hgemm
     at::Tensor c
 )
 {
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
     #ifdef __HIP_PLATFORM_AMD__
-        // rocBLAS on gfx11 has no WMMA solutions for fp16 x fp16 -> fp32 output (~16 TFLOPS vs ~80 for
-        // fp16 output), so larger products go through an fp16 result and a widening copy
+        if (rdna3_wmma_gemm_try(a, b, c, stream)) return;
+        // Fallback when EXL3_RDNA3_WMMA=0 or unaligned K/N
         if (c.dtype() == at::kFloat && a.dtype() == at::kHalf && a.numel() / a.size(-1) >= 64)
         {
             at::Tensor c16 = at::empty(c.sizes(), c.options().dtype(at::kHalf));
@@ -125,6 +132,9 @@ void hgemm_batched
     at::Tensor c
 )
 {
+    #ifdef __HIP_PLATFORM_AMD__
+        if (rdna3_wmma_batched_try(a, w, c, at::cuda::getCurrentCUDAStream().stream())) return;
+    #endif
     // Reconstruct-path GEMM: the fp16-accumulator kernel where it pays (GeForce), else cuBLAS
     if (hgemm_f16acc_try(a, w, c)) return;
 

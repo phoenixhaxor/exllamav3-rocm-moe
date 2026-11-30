@@ -287,9 +287,9 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
                 add_gr(s.z_flat, z_proj->bias.value(), s.z_flat, graph);
         }
 
-        // With the gated norm folded into o_proj's input transform, the megakernel also writes that transform
+        // Two-stage fused GDN pipeline + gated-norm o_proj input transform (captures into HIP graphs too)
         const bool gnorm_path = gdn_fuse_gnorm() && norm->w_groups == 1 && !norm->gate_first;
-        core_done = !graph && gdn_core_mk
+        core_done = gdn_core_mk
         (
             x, ba_weight_t, ba_bias, s.ba, s.qkv, conv_state, slots, conv1d_weight, conv1d_bias, s.conv_out,
             dt_bias, a_log, beta_scale, recurrent_state, s.core_attn_out,
@@ -297,7 +297,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             gnorm_path ? c10::optional<at::Tensor>(o_proj->suh) : c10::nullopt,
             gnorm_path ? c10::optional<at::Tensor>(norm->weight) : c10::nullopt,
             gnorm_path ? c10::optional<at::Tensor>(s.z) : c10::nullopt,
-            norm->rms_norm_eps, norm->constant_bias, norm->gate_act == 1
+            norm->rms_norm_eps, norm->constant_bias, norm->gate_act == 1,
+            graph
         );
 
         if (!core_done)

@@ -754,3 +754,49 @@ Forces the quantizer's dense trellis specializations (`quantize_tiles_optimized.
 off (`0`) regardless of the per-architecture dispatch (on for every K on sm_120; per K and codebook
 on Ada and Ampere where measured faster; the original kernels elsewhere). For experiments only: the
 choice also sizes the quantizer's scratch buffers.
+
+## ROCm / RDNA3 & N-Gram Extensions
+
+### `EXL3_RDNA3_WMMA` (default: `1`)
+
+Controls the native AMD RDNA3 (`gfx11`, Wave32) WMMA matrix-core GEMM (`rdna3_wmma.cu`, true IEEE
+`fp32` accumulation via `v_wmma_f32_16x16x16_f16_w32`). `1` (default) routes all `fp32`-output
+2D/3D GEMMs (fixing `rocBLAS`'s ~16 TFLOPS non-WMMA `fp32`-output cliff without `fp16` truncation
+copies) plus small-`M` (`M <= 64`) strided-batched `fp16` MoE projections through the native kernel;
+`2` forces all eligible `fp16` GEMMs through it as well; `0` disables it.
+
+### `EXL3_RDNA3_QSA` (default: `1`), `EXL3_RDNA3_QSA_SPLIT_MULT` (default: `8`)
+
+Controls the native RDNA3 Wave32 QSA sparse gathered-GQA split & combine kernels (`rdna3_attn.cu`),
+used both inside `BC_Attention`'s captured HIP graphs (`regime == 1`) and by `qsa_sparse_attend_rows`
+(`PAGED=0` `EXL3_KV_STREAM=1` and `PAGED=1`) for `R <= 64`. Computes exact `GROUP` rows per KV head
+(eliminating `10/16` WMMA row padding on `group = 6`). Set `EXL3_RDNA3_QSA=0` to fall back to Triton.
+
+### `EXL3_MOE_RECON_MIN_ROWS` (default: `2`)
+
+Minimum per-expert assignment count to enter `BatchReconLayer` during prefill when no fused `exl3_moe`
+kernel is present (ROCm), collapsing up to 150 serial per-expert Python loops per layer into a few
+strided-batched WMMA launches.
+
+### `EXL3_MOE_TAIL_RENORM` (default: `1`)
+
+When `EXL3_MOE_TAIL_SKIP > 0` (default `0`, lossless) skips a low-ranked CPU expert pick in a row,
+rescales the kept routing weights of that row in both device `w` and pinned host `h_w` so the row's
+weight sum is preserved identically.
+
+### `EXL3_ROUTING_DET` (default: `1`)
+
+Enables the deterministic `int8` Ozaki router GEMM (`routing_gemm.cu`, `32.25 KB` single-stage LDS
+tile on ROCm) for `M > 1` routing passes. Set to `0` to fall back to `hgemm`.
+
+### `EXL3_NGRAM_CACHE_MB` (default: `512`), `EXL3_NGRAM_THREADS` (default: `min(8, ncpu // 4)`)
+
+Configures the 64-shard, 4-way set-associative C++ RAM row cache (`ngram.cu`) in front of disk-streamed
+`ngram_embedding` `pread` calls (~4.2M hot 102-byte rows in `512` MB, ~40x denser than 4 KB OS page
+cache pages), and caps background `pread` worker threads so pinned CPU MoE cores are not preempted.
+Set `EXL3_NGRAM_CACHE_MB=0` to disable the row cache.
+
+### `EXL3_MOE_IDLE_SLEEP_US` (default: `1000`)
+
+Sleep duration in microseconds for CPU MoE worker threads after `> 55 ms` of complete inactivity
+(65,536 `PAUSE` spins + 1,024 short `50 us` naps), allowing CPU CCDs to enter deep C-states when idle.

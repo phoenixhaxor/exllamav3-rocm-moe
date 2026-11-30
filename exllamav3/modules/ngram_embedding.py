@@ -601,24 +601,35 @@ class NGramEmbedding(Module):
             self._forget(entry)
             self.prefetch_stats["hit"] += 1
             pin = entry["pin"]
-            U = entry["future"].result()
+            try:
+                U = entry["future"].result()
+            except Exception:
+                pin.held = False
+                raise
         else:
             self.prefetch_stats["miss"] += 1
             pin = self._acquire_pin(n, row_words, row_dtype)
-            U = self._stage(ids, pin)
+            try:
+                U = self._stage(ids, pin)
+            except Exception:
+                pin.held = False
+                raise
 
-        packed_d = pin.packed[:U].to(dev, non_blocking = True)
-        inv_d = pin.inverse[:n].to(dev, non_blocking = True)
-        if trellis:
-            heads_d = pin.heads[:U].to(dev, non_blocking = True)
-            rows = torch.empty((U, ROW_DIM), dtype = torch.half, device = dev)
-            ext.ngram_dequant(packed_d, self.K, heads_d, self.head_bias, rows)
-        else:
-            rows = packed_d.float()
-        if rows.is_cuda:
-            pin.event = torch.cuda.Event()
-            pin.event.record(torch.cuda.current_stream(rows.device))
-        pin.held = False
+        try:
+            packed_d = pin.packed[:U].to(dev, non_blocking = True)
+            inv_d = pin.inverse[:n].to(dev, non_blocking = True)
+            if trellis:
+                heads_d = pin.heads[:U].to(dev, non_blocking = True)
+                rows = torch.empty((U, ROW_DIM), dtype = torch.half, device = dev)
+                ext.ngram_dequant(packed_d, self.K, heads_d, self.head_bias, rows)
+            else:
+                rows = packed_d.float()
+            if rows.is_cuda:
+                if pin.event is None:
+                    pin.event = torch.cuda.Event()
+                pin.event.record(torch.cuda.current_stream(rows.device))
+        finally:
+            pin.held = False
         out = rows.index_select(0, inv_d).view(bsz, out_len, H * ROW_DIM)
         dt = out_dtype or self.out_dtype or torch.half
         return out.to(dt)

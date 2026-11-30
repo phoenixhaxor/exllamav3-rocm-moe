@@ -52,7 +52,7 @@ void moe_split_issue
     const c10::optional<at::Tensor>& map,
     const c10::optional<at::Tensor>& hist,
     const at::Tensor& y,
-    const at::Tensor& w,
+    at::Tensor w,
     int64_t h_sel_ptr,
     int64_t h_x_ptr,
     int64_t h_w_ptr,
@@ -61,6 +61,7 @@ void moe_split_issue
     const int64_t hi,
     const int64_t first_cpu,
     const int64_t tail_rank,
+    const bool tail_renorm,
     const c10::optional<at::Tensor>& stats
 );
 

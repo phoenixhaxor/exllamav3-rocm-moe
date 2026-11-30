@@ -116,29 +116,39 @@ __device__ __forceinline__ float det_flush(int hh, int x, float scale, float acc
     return __fmaf_rn(sum, scale, acc);
 }
 
-__device__ __forceinline__ unsigned det_smem_u32(const void* p) { return rocm_g2s(p); }
 #ifdef __HIP_PLATFORM_AMD__
-__device__ __forceinline__ void det_cp_async16(unsigned dst, const void* src, int src_bytes)
+using det_smem_t = uintptr_t;
+__device__ __forceinline__ det_smem_t det_smem_u32(const void* p) { return (det_smem_t) p; }
+__device__ __forceinline__ void det_cp_async16(det_smem_t dst, const void* src, int src_bytes)
 {
-    char* d = (char*) rocm_sh_ptr(dst);
-    unsigned char tmp[16];
-    for (int i = 0; i < 16; ++i) tmp[i] = i < src_bytes ? ((const unsigned char*) src)[i] : 0;
-    *(uint4*) d = *(const uint4*) tmp;
+    char* d = (char*) dst;
+    if (src_bytes == 16)
+    {
+        *(uint4*) d = *(const uint4*) src;
+    }
+    else
+    {
+        unsigned char tmp[16];
+        for (int i = 0; i < 16; ++i) tmp[i] = i < src_bytes ? ((const unsigned char*) src)[i] : 0;
+        *(uint4*) d = *(const uint4*) tmp;
+    }
 }
 __device__ __forceinline__ void det_cp_async_commit() { }
 template <int N> __device__ __forceinline__ void det_cp_async_wait() { __syncthreads(); }
-__device__ __forceinline__ void det_ldmatrix_x4(unsigned* r, unsigned addr)
+__device__ __forceinline__ void det_ldmatrix_x4(unsigned* r, det_smem_t addr)
 {
-    rocm_ldsm4(r, rocm_sh_ptr(addr));
+    rocm_ldsm4(r, (const void*) addr);
 }
 #else
-__device__ __forceinline__ void det_cp_async16(unsigned dst, const void* src, int src_bytes)
+using det_smem_t = unsigned;
+__device__ __forceinline__ det_smem_t det_smem_u32(const void* p) { return (det_smem_t) __cvta_generic_to_shared(p); }
+__device__ __forceinline__ void det_cp_async16(det_smem_t dst, const void* src, int src_bytes)
 {
     asm volatile("cp.async.cg.shared.global [%0], [%1], 16, %2;\n" :: "r"(dst), "l"(src), "r"(src_bytes));
 }
 __device__ __forceinline__ void det_cp_async_commit() { asm volatile("cp.async.commit_group;\n" ::); }
 template <int N> __device__ __forceinline__ void det_cp_async_wait() { asm volatile("cp.async.wait_group %0;\n" :: "n"(N)); }
-__device__ __forceinline__ void det_ldmatrix_x4(unsigned* r, unsigned addr)
+__device__ __forceinline__ void det_ldmatrix_x4(unsigned* r, det_smem_t addr)
 {
     asm volatile("ldmatrix.sync.aligned.m8n8.x4.shared.b16 {%0,%1,%2,%3}, [%4];\n"
                  : "=r"(r[0]), "=r"(r[1]), "=r"(r[2]), "=r"(r[3]) : "r"(addr));
@@ -154,14 +164,14 @@ template <int ROWB> __device__ __forceinline__ int det_swz(int r, int c) { retur
 
 // A fragment (16 x 32 int8, one m-tile) for lane l via ldmatrix.x4: row (l & 7) + ((l >> 3) & 1) * 8, k piece (l >> 4)
 template <int ROWB = 128>
-__device__ __forceinline__ void det_load_a(unsigned* frag, unsigned tile_base, int row0, int kpiece0, int lane)
+__device__ __forceinline__ void det_load_a(unsigned* frag, det_smem_t tile_base, int row0, int kpiece0, int lane)
 {
     const int row = row0 + (lane & 7) + ((lane >> 3) & 1) * 8;
     det_ldmatrix_x4(frag, tile_base + det_swz<ROWB>(row, kpiece0 + (lane >> 4)));
 }
 // B fragments for two n-tiles (16 n x 32 k): r[0..1] = n-tile 0, r[2..3] = n-tile 1
 template <int ROWB = 128>
-__device__ __forceinline__ void det_load_b2(unsigned* r4, unsigned tile_base, int n0, int kpiece0, int lane)
+__device__ __forceinline__ void det_load_b2(unsigned* r4, det_smem_t tile_base, int n0, int kpiece0, int lane)
 {
     const int n = n0 + (lane & 7) + ((lane >> 4) & 1) * 8;
     det_ldmatrix_x4(r4, tile_base + det_swz<ROWB>(n, kpiece0 + ((lane >> 3) & 1)));

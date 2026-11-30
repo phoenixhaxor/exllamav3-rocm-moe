@@ -160,8 +160,6 @@ void rdna3_attn_decode_split_kernel
         }
         qsum[gr][g] = s;
     }
-    if constexpr (TG > 1)
-        for (int i = threadIdx.x; i < RW * HD; i += NTH) (&accm[0][0])[i] = 0.0f;
     __syncthreads();
 
     const float sm_scale = QC > 0 ? rsqrtf((float) HD) / 128.0f : rsqrtf((float) HD);
@@ -347,22 +345,35 @@ void rdna3_attn_decode_split_kernel
     }
     else
     {
-        // Merge the token-group waves through LDS
+        // Merge the token-group waves through LDS in fixed wave order (w = 0 .. TG - 1)
+        // for bitwise-reproducible FP32 accumulation without LDS atomicAdd contention
         #pragma unroll
         for (int r = 0; r < RW; ++r)
             if (lane == 0) { mw[warp][r] = m[r]; lw[warp][r] = l[r]; }
         __syncthreads();
         #pragma unroll
-        for (int r = 0; r < RW; ++r)
+        for (int w = 0; w < TG; ++w)
         {
-            float mt = -INFINITY;
-            #pragma unroll
-            for (int w = 0; w < TG; ++w) mt = fmaxf(mt, mw[w][r]);
-            const float f = m[r] == -INFINITY ? 0.0f : __expf(m[r] - mt);
-            #pragma unroll
-            for (int j = 0; j < DPL; ++j) atomicAdd(&accm[r][lane * DPL + j], acc[r][j] * f);
+            if (warp == w)
+            {
+                #pragma unroll
+                for (int r = 0; r < RW; ++r)
+                {
+                    float mt = -INFINITY;
+                    #pragma unroll
+                    for (int ww = 0; ww < TG; ++ww) mt = fmaxf(mt, mw[ww][r]);
+                    const float f = m[r] == -INFINITY ? 0.0f : __expf(m[r] - mt);
+                    #pragma unroll
+                    for (int j = 0; j < DPL; ++j)
+                    {
+                        const float val = acc[r][j] * f;
+                        if (w == 0) accm[r][lane * DPL + j] = val;
+                        else        accm[r][lane * DPL + j] += val;
+                    }
+                }
+            }
+            __syncthreads();
         }
-        __syncthreads();
         if (split >= num_splits) return;
         for (int i = threadIdx.x; i < BLOCK_ROWS * HD; i += NTH)
         {
@@ -1088,7 +1099,518 @@ static fp_rdna3_attn pick_heads(int nkv, int group, int ql)
     return nullptr;
 }
 
+// -------------------------------------------------------------------------------------------------
+// Native RDNA3 QSA sparse gathered GQA split + combine kernels (gfx11, Wave32).
+// Exact RW = GROUP query heads per KV head (zero 10/16 WMMA padding waste on group=6),
+// v_perm_b32 Q8 unpack + v_dot2_f32_f16, wave-any early skip on -1 padding blocks, and
+// deterministic fixed-order 4-wave LDS merge. Covers both PAGED=1 (BC_Attention HIP graphs &
+// paged eager) and PAGED=0 (EXL3_KV_STREAM=1 flat staged K/V).
+// -------------------------------------------------------------------------------------------------
+
+template <int QC, int HD, int NKV, int GROUP, int PAGED>
+__global__ __launch_bounds__(128)
+void rdna3_qsa_sparse_split_kernel_impl
+(
+    const half* __restrict__ q,
+    const void* __restrict__ k_cache,
+    const void* __restrict__ v_cache,
+    const int* __restrict__ block_table,
+    const int* __restrict__ indices,
+    float* __restrict__ partial_o,
+    float* __restrict__ partial_ml,
+    int k_len,
+    int num_pages_per_seq,
+    int num_splits,
+    int split_len,
+    const half* __restrict__ k_scales,
+    const half* __restrict__ v_scales,
+    const half* __restrict__ h32,
+    void* scratch0,
+    void* scratch1
+)
+{
+    using namespace rdna3_attn;
+    (void) h32; (void) scratch0; (void) scratch1;
+    constexpr int TG = 4;
+    constexpr int WAVES = 4;
+    constexpr int NTH = 128;
+    constexpr int BLOCK_ROWS = 16;
+    constexpr int RW = GROUP;
+    constexpr int G = HD / 32;
+    constexpr int DPL = HD / 32;
+    constexpr int NQH = NKV * GROUP;
+    constexpr int H_BLOCKS = (GROUP + 15) / 16;
+
+    __shared__ uint32_t qs[RW][HD / 2];
+    __shared__ float qsum[RW][G];
+    __shared__ float pbuf[WAVES][TB][RW];
+    __shared__ float accm[RW][HD];
+    __shared__ float mw[WAVES][RW], lw[WAVES][RW];
+
+    const int pid = blockIdx.x;
+    const int split = blockIdx.y;
+    const int warp = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+
+    const int h_block = pid % H_BLOCKS;
+    if (h_block != 0) return;
+    const int bh = pid / H_BLOCKS;
+    const int batch = bh / NKV;
+    const int kvh = bh % NKV;
+
+    const int n_start = split * split_len;
+    const int n_end = min(n_start + split_len, k_len);
+
+    for (int task = threadIdx.x; task < RW * G; task += NTH)
+    {
+        const int hl = task / G, g = task % G;
+        float x[32];
+        const half* qp = q + ((size_t) (batch * NQH + kvh * GROUP + hl)) * HD + g * 32;
+        #pragma unroll
+        for (int i = 0; i < 32; ++i) x[i] = __half2float(qp[i]);
+        if constexpr (QC > 0)
+        {
+            #pragma unroll
+            for (int h = 1; h < 32; h <<= 1)
+                #pragma unroll
+                for (int i = 0; i < 32; ++i)
+                    if (!(i & h)) { float a = x[i], b = x[i + h]; x[i] = a + b; x[i + h] = a - b; }
+            #pragma unroll
+            for (int i = 0; i < 32; ++i) x[i] *= 0.17677669529663687f;
+        }
+        float s = 0.0f;
+        #pragma unroll
+        for (int i = 0; i < 16; ++i)
+        {
+            half2 v = __floats2half2_rn(x[2 * i], x[2 * i + 1]);
+            s += __low2float(v) + __high2float(v);
+            qs[hl][g * 16 + i] = *reinterpret_cast<uint32_t*>(&v);
+        }
+        qsum[hl][g] = s;
+    }
+    __syncthreads();
+
+    const float sm_scale = QC > 0 ? rsqrtf((float) HD) / 128.0f : rsqrtf((float) HD);
+
+    float m[RW], l[RW], acc[RW][DPL], psum[RW];
+    #pragma unroll
+    for (int r = 0; r < RW; ++r)
+    {
+        m[r] = -INFINITY; l[r] = 0.0f; psum[r] = 0.0f;
+        #pragma unroll
+        for (int j = 0; j < DPL; ++j) acc[r][j] = 0.0f;
+    }
+
+    const size_t row_elems = (size_t) NKV * HD;
+    const int* bt = PAGED ? (block_table + (size_t) batch * num_pages_per_seq) : nullptr;
+    const int* idx_row = indices + (size_t) batch * k_len;
+
+    for (int b0 = n_start + warp * TB; b0 < n_end; b0 += TG * TB)
+    {
+        const int pos = b0 + lane;
+        const int idx = pos < n_end ? idx_row[pos] : -1;
+        const bool tvalid = idx >= 0;
+        const uint32_t valid_mask = __ballot(tvalid);
+        if (!valid_mask) continue;
+
+        const int fallback_lane = __ffs(valid_mask) - 1;
+        const int idx_safe = tvalid ? idx : __shfl(idx, fallback_lane);
+        const int tok_row = PAGED ? (bt[idx_safe / PAGE] * PAGE + (idx_safe % PAGE)) : idx_safe;
+        const size_t kbase = (size_t) tok_row * row_elems + (size_t) kvh * HD;
+
+        float s[RW];
+        #pragma unroll
+        for (int r = 0; r < RW; ++r) s[r] = 0.0f;
+
+        #pragma unroll 1
+        for (int g = 0; g < G; ++g)
+        {
+            uint32_t kw[16];
+            float gs = 1.0f;
+            if constexpr (QC > 0)
+            {
+                const uint4* kp = (const uint4*) ((const uint8_t*) k_cache + kbase + g * 32);
+                uint4 a = kp[0], b = kp[1];
+                uint32_t w8[8] = {a.x, a.y, a.z, a.w, b.x, b.y, b.z, b.w};
+                #pragma unroll
+                for (int i = 0; i < 8; ++i)
+                {
+                    kw[2 * i]     = rdna3_attn::bytes_to_h2c(w8[i], 0x04010400u);
+                    kw[2 * i + 1] = rdna3_attn::bytes_to_h2c(w8[i], 0x04030402u);
+                }
+                gs = __half2float(k_scales[(size_t) tok_row * (NKV * G) + kvh * G + g]);
+            }
+            else
+            {
+                const uint4* kp = (const uint4*) ((const half*) k_cache + kbase + g * 32);
+                #pragma unroll
+                for (int i = 0; i < 4; ++i)
+                {
+                    uint4 v = kp[i];
+                    kw[4 * i] = v.x; kw[4 * i + 1] = v.y; kw[4 * i + 2] = v.z; kw[4 * i + 3] = v.w;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < RW; ++r)
+            {
+                float d = 0.0f;
+                #pragma unroll
+                for (int i = 0; i < 16; ++i) d = rdna3_attn::dot2(qs[r][g * 16 + i], kw[i], d);
+                if constexpr (QC > 0) s[r] += (d + 0.5f * qsum[r][g]) * gs;
+                else                  s[r] += d;
+            }
+        }
+
+        #pragma unroll
+        for (int r = 0; r < RW; ++r)
+        {
+            const float sc = tvalid ? s[r] * sm_scale : -INFINITY;
+            const float bmax = rdna3_attn::wave_max(sc);
+            const float m_new = fmaxf(m[r], bmax);
+            const float alpha = m[r] == -INFINITY ? 0.0f : __expf(m[r] - m_new);
+            const float p = sc == -INFINITY ? 0.0f : __expf(sc - m_new);
+            l[r] = l[r] * alpha + p;
+            if constexpr (QC > 0) psum[r] *= alpha;
+            #pragma unroll
+            for (int j = 0; j < DPL; ++j) acc[r][j] *= alpha;
+            m[r] = m_new;
+            pbuf[warp][lane][r] = p;
+        }
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+
+        #pragma unroll 4
+        for (int tt = 0; tt < TB; ++tt)
+        {
+            if (!(valid_mask & (1u << tt))) continue;
+            const int ti = __shfl(tok_row, tt);
+            const size_t vbase = (size_t) ti * row_elems + (size_t) kvh * HD;
+            float vf[DPL];
+            float vs = 1.0f;
+            if constexpr (QC > 0)
+            {
+                const uint8_t* vp = (const uint8_t*) v_cache + vbase + lane * DPL;
+                #pragma unroll
+                for (int j = 0; j < DPL; j += 4)
+                {
+                    uint32_t w = *(const uint32_t*) (vp + j);
+                    vf[j]     = (float) (w & 0xffu);
+                    vf[j + 1] = (float) ((w >> 8) & 0xffu);
+                    vf[j + 2] = (float) ((w >> 16) & 0xffu);
+                    vf[j + 3] = (float) ((w >> 24) & 0xffu);
+                }
+                vs = __half2float(v_scales[(size_t) ti * (NKV * G) + kvh * G + (lane * DPL) / 32]) * (1.0f / 128.0f);
+            }
+            else
+            {
+                const half2* vp = (const half2*) ((const half*) v_cache + vbase + lane * DPL);
+                #pragma unroll
+                for (int j = 0; j < DPL; j += 2)
+                {
+                    float2 f = __half22float2(vp[j / 2]);
+                    vf[j] = f.x; vf[j + 1] = f.y;
+                }
+            }
+            #pragma unroll
+            for (int r = 0; r < RW; ++r)
+            {
+                const float pp = pbuf[warp][tt][r] * vs;
+                if constexpr (QC > 0) psum[r] += pp;
+                #pragma unroll
+                for (int j = 0; j < DPL; ++j) acc[r][j] = fmaf(pp, vf[j], acc[r][j]);
+            }
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < RW; ++r)
+    {
+        l[r] = rdna3_attn::wave_sum(l[r]);
+        if constexpr (QC > 0)
+        {
+            #pragma unroll
+            for (int j = 0; j < DPL; ++j) acc[r][j] -= 127.5f * psum[r];
+        }
+        if (lane == 0) { mw[warp][r] = m[r]; lw[warp][r] = l[r]; }
+    }
+    __syncthreads();
+
+    #pragma unroll
+    for (int w = 0; w < TG; ++w)
+    {
+        if (warp == w)
+        {
+            #pragma unroll
+            for (int r = 0; r < RW; ++r)
+            {
+                float mt = -INFINITY;
+                #pragma unroll
+                for (int ww = 0; ww < TG; ++ww) mt = fmaxf(mt, mw[ww][r]);
+                const float f = m[r] == -INFINITY ? 0.0f : __expf(m[r] - mt);
+                #pragma unroll
+                for (int j = 0; j < DPL; ++j)
+                {
+                    const float val = acc[r][j] * f;
+                    if (w == 0) accm[r][lane * DPL + j] = val;
+                    else        accm[r][lane * DPL + j] += val;
+                }
+            }
+        }
+        __syncthreads();
+    }
+
+    if (split >= num_splits) return;
+    for (int i = threadIdx.x; i < BLOCK_ROWS * HD; i += NTH)
+    {
+        const int r16 = i / HD;
+        float* po = partial_o + ((size_t) (bh * H_BLOCKS) * num_splits + split) * BLOCK_ROWS * HD;
+        po[i] = r16 < RW ? accm[r16][i % HD] : 0.0f;
+    }
+    if (threadIdx.x < BLOCK_ROWS)
+    {
+        const int r = threadIdx.x;
+        float mt = -INFINITY, lt = 0.0f;
+        if (r < RW)
+        {
+            #pragma unroll
+            for (int w = 0; w < TG; ++w) mt = fmaxf(mt, mw[w][r]);
+            #pragma unroll
+            for (int w = 0; w < TG; ++w)
+                if (mw[w][r] != -INFINITY) lt += lw[w][r] * __expf(mw[w][r] - mt);
+        }
+        float* pm = partial_ml + ((size_t) (bh * H_BLOCKS) * num_splits + split) * BLOCK_ROWS * 2;
+        pm[r * 2] = mt;
+        pm[r * 2 + 1] = lt;
+    }
+}
+
+template <int QC, int HD, int NKV, int GROUP>
+__global__ __launch_bounds__(256)
+void rdna3_qsa_combine_kernel
+(
+    const float* __restrict__ partial_o,
+    const float* __restrict__ partial_ml,
+    half* __restrict__ out,
+    int num_splits
+)
+{
+    constexpr int BLOCK_ROWS = 16;
+    constexpr int DPL = HD / 32;
+    constexpr int NQH = NKV * GROUP;
+
+    const int bh = blockIdx.x;
+    const int batch = bh / NKV;
+    const int kvh = bh % NKV;
+    const int hl = threadIdx.x >> 5;
+    const int lane = threadIdx.x & 31;
+    if (hl >= GROUP) return;
+
+    float m = -INFINITY, l = 0.0f;
+    float acc[DPL];
+    #pragma unroll
+    for (int j = 0; j < DPL; ++j) acc[j] = 0.0f;
+
+    for (int s = 0; s < num_splits; ++s)
+    {
+        const size_t pbase = ((size_t) bh * num_splits + s);
+        const float* pm = partial_ml + (pbase * BLOCK_ROWS + hl) * 2;
+        const float ms = pm[0];
+        const float ls = pm[1];
+        if (ms == -INFINITY) continue;
+        const float m_new = fmaxf(m, ms);
+        const float a0 = m == -INFINITY ? 0.0f : __expf(m - m_new);
+        const float a1 = __expf(ms - m_new);
+        l = l * a0 + ls * a1;
+        m = m_new;
+        const float* po = partial_o + (pbase * BLOCK_ROWS + hl) * HD + lane * DPL;
+        #pragma unroll
+        for (int j = 0; j < DPL; ++j) acc[j] = acc[j] * a0 + po[j] * a1;
+    }
+
+    const float inv_l = l > 0.0f ? 1.0f / l : 0.0f;
+    #pragma unroll
+    for (int j = 0; j < DPL; ++j) acc[j] *= inv_l;
+
+    if constexpr (QC > 0)
+    {
+        // Fast 32-point Walsh-Hadamard inverse rotation across the 32 lanes of the wave:
+        // transpose [lane][0..DPL-1]? Each 32-element group g has 1 element per lane at index g
+        // if strided by 32, or here lane holds contiguous elements [lane * DPL .. +DPL-1].
+        // Stage the wave's HD floats in wave-private LDS for exact 32-point group butterflies.
+        __shared__ float s_rot[8][HD];
+        #pragma unroll
+        for (int j = 0; j < DPL; ++j) s_rot[hl][lane * DPL + j] = acc[j];
+        __builtin_amdgcn_fence(__ATOMIC_RELEASE, "wavefront");
+        __builtin_amdgcn_wave_barrier();
+        __builtin_amdgcn_fence(__ATOMIC_ACQUIRE, "wavefront");
+        half* out_row = out + ((size_t) (batch * NQH + kvh * GROUP + hl)) * HD;
+        #pragma unroll
+        for (int g = 0; g < HD / 32; ++g)
+        {
+            float v = s_rot[hl][g * 32 + lane];
+            #pragma unroll
+            for (int h = 1; h < 32; h <<= 1)
+            {
+                float peer = __shfl_xor(v, h);
+                v = (lane & h) ? (peer - v) : (v + peer);
+            }
+            out_row[g * 32 + lane] = __float2half_rn(v * 0.17677669529663687f);
+        }
+    }
+    else
+    {
+        half* out_row = out + ((size_t) (batch * NQH + kvh * GROUP + hl)) * HD + lane * DPL;
+        #pragma unroll
+        for (int j = 0; j < DPL; ++j) out_row[j] = __float2half_rn(acc[j]);
+    }
+}
+
+typedef void (*fp_rdna3_qsa_split)(const half*, const void*, const void*, const int*, const int*,
+                                   float*, float*, int, int, int, int,
+                                   const half*, const half*, const half*, void*, void*);
+
+template <int QC, int HD, int PAGED>
+static fp_rdna3_qsa_split pick_qsa_heads(int nkv, int group)
+{
+    if (nkv == 4 && group == 6) return rdna3_qsa_sparse_split_kernel_impl<QC, HD, 4, 6, PAGED>;
+    if (nkv == 8 && group == 4) return rdna3_qsa_sparse_split_kernel_impl<QC, HD, 8, 4, PAGED>;
+    if (nkv == 4 && group == 4) return rdna3_qsa_sparse_split_kernel_impl<QC, HD, 4, 4, PAGED>;
+    if (nkv == 2 && group == 6) return rdna3_qsa_sparse_split_kernel_impl<QC, HD, 2, 6, PAGED>;
+    return nullptr;
+}
+
+template <int QC, int HD>
+static void launch_qsa_combine(int programs, int nkv, int group, const float* po, const float* pm, half* out, int splits, cudaStream_t stream)
+{
+    if      (nkv == 4 && group == 6) rdna3_qsa_combine_kernel<QC, HD, 4, 6><<<programs, 256, 0, stream>>>(po, pm, out, splits);
+    else if (nkv == 8 && group == 4) rdna3_qsa_combine_kernel<QC, HD, 8, 4><<<programs, 256, 0, stream>>>(po, pm, out, splits);
+    else if (nkv == 4 && group == 4) rdna3_qsa_combine_kernel<QC, HD, 4, 4><<<programs, 256, 0, stream>>>(po, pm, out, splits);
+    else if (nkv == 2 && group == 6) rdna3_qsa_combine_kernel<QC, HD, 2, 6><<<programs, 256, 0, stream>>>(po, pm, out, splits);
+}
+
+static bool rdna3_qsa_enabled()
+{
+    static const bool en = !(std::getenv("EXL3_RDNA3_QSA") && std::getenv("EXL3_RDNA3_QSA")[0] == '0');
+    return en;
+}
+
 #endif
+
+std::shared_ptr<TritonKernel> rdna3_qsa_sparse_split_kernel(int qc, int head_dim, int n_kv_heads, int group)
+{
+    #ifdef __HIP_PLATFORM_AMD__
+        if (!rdna3_qsa_enabled()) return nullptr;
+        fp_rdna3_qsa_split k = nullptr;
+        if (qc == 8 && head_dim == 256) k = pick_qsa_heads<8, 256, 1>(n_kv_heads, group);
+        if (qc == 0 && head_dim == 256) k = pick_qsa_heads<0, 256, 1>(n_kv_heads, group);
+        if (qc == 8 && head_dim == 128) k = pick_qsa_heads<8, 128, 1>(n_kv_heads, group);
+        if (qc == 0 && head_dim == 128) k = pick_qsa_heads<0, 128, 1>(n_kv_heads, group);
+        if (!k) return nullptr;
+        hipFunction_t fn;
+        cuda_check(hipGetFuncBySymbol(&fn, (const void*) k));
+        return std::make_shared<TritonKernel>((void*) fn, std::string("rdna3_qsa_sparse_split"), 4, 0);
+    #else
+        (void) qc; (void) head_dim; (void) n_kv_heads; (void) group;
+        return nullptr;
+    #endif
+}
+
+bool rdna3_qsa_sparse_attend
+(
+    const at::Tensor& q,
+    const at::Tensor& k,
+    const at::Tensor& v,
+    const at::Tensor& indices,
+    const c10::optional<at::Tensor>& block_table,
+    int page_size,
+    int qc_bits,
+    const c10::optional<at::Tensor>& k_scales,
+    const c10::optional<at::Tensor>& v_scales,
+    int n_kv_heads,
+    double sm_scale,
+    at::Tensor& partial_o,
+    at::Tensor& partial_ml,
+    at::Tensor& out
+)
+{
+    #ifdef __HIP_PLATFORM_AMD__
+        if (!rdna3_qsa_enabled()) return false;
+        const int R = (int) q.size(0);
+        const int n_q_heads = (int) q.size(1);
+        const int hd = (int) q.size(2);
+        if (R <= 0 || R > 64 || (hd != 128 && hd != 256)) return false;
+        if (qc_bits != 0 && qc_bits != 8) return false;
+        if (n_kv_heads <= 0 || n_q_heads % n_kv_heads != 0) return false;
+        const int group = n_q_heads / n_kv_heads;
+        if (group > 8) return false;
+        if (fabs(sm_scale - 1.0 / sqrt((double) hd)) > 1e-5) return false;
+        const bool paged = block_table.has_value();
+        if (paged && page_size != 256) return false;
+        if (qc_bits > 0 && (!k_scales.has_value() || !v_scales.has_value())) return false;
+
+        fp_rdna3_qsa_split k_fn = nullptr;
+        if (paged)
+        {
+            if (qc_bits == 8 && hd == 256) k_fn = pick_qsa_heads<8, 256, 1>(n_kv_heads, group);
+            if (qc_bits == 0 && hd == 256) k_fn = pick_qsa_heads<0, 256, 1>(n_kv_heads, group);
+            if (qc_bits == 8 && hd == 128) k_fn = pick_qsa_heads<8, 128, 1>(n_kv_heads, group);
+            if (qc_bits == 0 && hd == 128) k_fn = pick_qsa_heads<0, 128, 1>(n_kv_heads, group);
+        }
+        else
+        {
+            if (qc_bits == 8 && hd == 256) k_fn = pick_qsa_heads<8, 256, 0>(n_kv_heads, group);
+            if (qc_bits == 0 && hd == 256) k_fn = pick_qsa_heads<0, 256, 0>(n_kv_heads, group);
+            if (qc_bits == 8 && hd == 128) k_fn = pick_qsa_heads<8, 128, 0>(n_kv_heads, group);
+            if (qc_bits == 0 && hd == 128) k_fn = pick_qsa_heads<0, 128, 0>(n_kv_heads, group);
+        }
+        if (!k_fn) return false;
+
+        const at::cuda::OptionalCUDAGuard device_guard(q.device());
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+        const int K_pad = (int) indices.size(1);
+        const int programs = R * n_kv_heads;
+        const int num_splits = (int) (partial_ml.numel() / ((int64_t) programs * 16 * 2));
+        if (num_splits < 1) return false;
+        const int per_split = CEIL_DIVIDE(K_pad, num_splits);
+        const int split_len = CEIL_DIVIDE(per_split, 32) * 32;
+        if (partial_o.numel() < (int64_t) programs * num_splits * 16 * hd) return false;
+
+        k_fn<<<dim3(programs, num_splits), 128, 0, stream>>>
+        (
+            (const half*) q.data_ptr(),
+            k.data_ptr(),
+            v.data_ptr(),
+            paged ? (const int*) block_table->data_ptr() : (const int*) indices.data_ptr(),
+            (const int*) indices.data_ptr(),
+            (float*) partial_o.data_ptr(),
+            (float*) partial_ml.data_ptr(),
+            K_pad,
+            paged ? (int) block_table->size(1) : 0,
+            num_splits,
+            split_len,
+            qc_bits > 0 ? (const half*) k_scales->data_ptr() : (const half*) q.data_ptr(),
+            qc_bits > 0 ? (const half*) v_scales->data_ptr() : (const half*) q.data_ptr(),
+            (const half*) q.data_ptr(),
+            nullptr,
+            nullptr
+        );
+
+        if      (qc_bits == 8 && hd == 256) launch_qsa_combine<8, 256>(programs, n_kv_heads, group, (const float*) partial_o.data_ptr(), (const float*) partial_ml.data_ptr(), (half*) out.data_ptr(), num_splits, stream);
+        else if (qc_bits == 0 && hd == 256) launch_qsa_combine<0, 256>(programs, n_kv_heads, group, (const float*) partial_o.data_ptr(), (const float*) partial_ml.data_ptr(), (half*) out.data_ptr(), num_splits, stream);
+        else if (qc_bits == 8 && hd == 128) launch_qsa_combine<8, 128>(programs, n_kv_heads, group, (const float*) partial_o.data_ptr(), (const float*) partial_ml.data_ptr(), (half*) out.data_ptr(), num_splits, stream);
+        else                                launch_qsa_combine<0, 128>(programs, n_kv_heads, group, (const float*) partial_o.data_ptr(), (const float*) partial_ml.data_ptr(), (half*) out.data_ptr(), num_splits, stream);
+
+        cuda_check(cudaPeekAtLastError());
+        return true;
+    #else
+        (void) q; (void) k; (void) v; (void) indices; (void) block_table; (void) page_size;
+        (void) qc_bits; (void) k_scales; (void) v_scales; (void) n_kv_heads; (void) sm_scale;
+        (void) partial_o; (void) partial_ml; (void) out;
+        return false;
+    #endif
+}
 
 std::shared_ptr<TritonKernel> rdna3_attn_split_kernel(int qc, int head_dim, int q_len, int n_kv_heads, int group)
 {

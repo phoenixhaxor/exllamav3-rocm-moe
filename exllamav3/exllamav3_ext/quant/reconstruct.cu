@@ -230,7 +230,9 @@ void reconstruct_had_tile
     int n = nb * 8;
     int row_len = gridDim.x * 128;
 
+    #ifndef __HIP_PLATFORM_AMD__
     __shared__ uint32_t s_packed[8][8][packed_size / 2];
+    #endif
     __shared__ half2 stile[128 * 64];
 
     auto tix = [&] (int R, int q, int p)
@@ -238,6 +240,7 @@ void reconstruct_had_tile
         return R * 64 + (q ^ ((R >> 2) & 31)) * 2 + p;
     };
 
+    #ifndef __HIP_PLATFORM_AMD__
     constexpr int j_int4 = packed_size / 8;
     for (int u = t; u < 8 * 8 * j_int4; u += RH_THREADS)
     {
@@ -248,13 +251,23 @@ void reconstruct_had_tile
         ((int4*) s_packed[j])[r] = ((const int4*) gp)[r];
     }
     __syncthreads();
+    #endif
 
     for (int jj = 0; jj < 8 * 8 / (RH_THREADS / 32); ++jj)
     {
         int j = (warp_id / 8) * (8 / (RH_THREADS / 256)) + jj;
         int wn = warp_id % 8;
- FragB frag[2];
+        FragB frag[2];
+        #ifdef __HIP_PLATFORM_AMD__
+        // RDNA3: decode directly from L0/L1-cached global trellis tile instead of staging s_packed
+        // in LDS, keeping workgroup LDS at exact 32 KB (4 workgroups = 32 waves/WGP = 100% occupancy)
+        const uint32_t* gp_tile = reinterpret_cast<const uint32_t*>(
+            g_packed + ((size_t) ((kb * 8 + j) * packed_blocks_n + packed_n_offset + n + wn)) * packed_size
+        );
+        dq_dispatch<K, cb, HALF>(gp_tile, lane_id * 8, frag[0], frag[1]);
+        #else
         dq_dispatch<K, cb, HALF>(s_packed[j][wn], lane_id * 8, frag[0], frag[1]);
+        #endif
 
         half2 n0 = __shfl_down_sync(EXL3_FULL_MASK, frag[0][0], 4, 32);
         half2 n1 = __shfl_down_sync(EXL3_FULL_MASK, frag[0][1], 4, 32);

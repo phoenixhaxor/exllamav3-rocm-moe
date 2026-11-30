@@ -78,10 +78,12 @@ class MoeCpuTuning:
         self.num_slots = int(os.environ.get("EXL3_MOE_CPU_SLOTS", 4))
         assert 1 <= self.num_slots <= 8, "EXL3_MOE_CPU_SLOTS must be 1..8 (MOE_MAX_SLOTS in moe_handoff.h)"
         self.cap_rows = int(os.environ.get("EXL3_MOE_CPU_SLOT_ROWS", 64))
-        # Tail skip for decode-size jobs (moe_split_issue_kernel): a CPU-resident expert that every row ranks this
-        # (1-based) or lower among its top-k picks is not computed, 0 = off. Changes the output slightly (Strata's
-        # STRATA_ROUTE_TAIL_SKIP, default 7 there). EXL3_MOE_TAIL_STATS=N prints the skipped share every N jobs
+        # Tail skip for decode-size jobs (moe_split_issue_kernel): a CPU-resident expert that a row ranks this
+        # (1-based) or lower among its top-k picks is not computed, 0 = off (default: lossless).
+        # EXL3_MOE_TAIL_RENORM=1 (default on) rescales kept routing weights per row so the row sum is preserved.
+        # EXL3_MOE_TAIL_STATS=N prints the skipped share every N jobs
         self.tail_skip = int(os.environ.get("EXL3_MOE_TAIL_SKIP", 0))
+        self.tail_renorm = os.environ.get("EXL3_MOE_TAIL_RENORM", "1") != "0"
         self.tail_stats = int(os.environ.get("EXL3_MOE_TAIL_STATS", 0))
         # Thread count fallback chain ends here; config.infer_params.moe_cpu_threads (or the
         # draft/MTP equivalent) takes precedence per host when set (MoeCpuHost.__init__)
@@ -1058,7 +1060,7 @@ class MoeCpuHost:
                 y, routing_weights,
                 slot["sel_dev"], slot["x_dev"], slot["w_dev"],
                 counts, slot_idx, hi, first_cpu,
-                TUNING.tail_skip, stats,
+                TUNING.tail_skip, TUNING.tail_renorm, stats,
             )
             ext.exl3_moe_flag_write(slot["data_ready"], seq)
             self.slot_last_seq[slot_idx] = seq

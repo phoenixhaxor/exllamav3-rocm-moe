@@ -42,7 +42,7 @@ def _gr_gate_mean(g: torch.Tensor, normed: torch.Tensor, norm_w: torch.Tensor | 
     R = g.shape[0]
     out = torch.empty((R, Dh), dtype = torch.half, device = g.device)
     BLOCK = 512
-    wt = norm_w.float().contiguous() if norm_w is not None else g
+    wt = (norm_w if norm_w.dtype == torch.float and norm_w.is_contiguous() else norm_w.float().contiguous()) if norm_w is not None else g
     _gr_gate_kernel[(R, triton.cdiv(Dh, BLOCK))](
         g.contiguous(), normed.contiguous(), wt, out, R, Dh, H, norm_w is not None, BLOCK, num_warps = 4)
     return out
@@ -488,7 +488,9 @@ class GatedResidual(Module):
             t = F.silu(dm[:, : self.rank] / H)
             if self.use_combine:
                 post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
-            up = self.upx_h.permute(0, 1, 3, 2).reshape(H * Dh, self.rank)
+            up_tmp = g_tensor_cache.get(dev, (H, Dh // 4, 4, self.rank), torch.half, "gr_up_tmp")
+            up_tmp.copy_(self.upx_h.permute(0, 1, 3, 2))
+            up = up_tmp.view(H * Dh, self.rank)
             g = torch.matmul(t, up.t())                                             # (R, H * Dh)
             if _gr_gate_fused_enable and g.is_cuda:
                 mixed = _gr_gate_mean(g, normed, self.norm_w.view(H, Dh), H, Dh)
@@ -555,7 +557,7 @@ class GatedResidual(Module):
             states = params.get("export_states")
             if states is None:
                 states = params["export_states"] = []
-            states.append(x.flatten(-2).half())
+            states.append(x.flatten(-2).clamp(-65504.0, 65504.0).half())
         b, s = x.shape[:2]
         # Conversion passes hold this output while other modules run; give them fresh tensors
         _, mixed = self._mix(x, cached = "capture" not in params and "quant_preserve" not in params)
