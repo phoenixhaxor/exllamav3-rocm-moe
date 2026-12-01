@@ -54,6 +54,7 @@ _mb_overlap_min = int(os.environ.get("EXL3_MB_OVERLAP_MIN", 3))
 # their CPU/streamed experts once over all rows (generator/prefill_group.py). Needs the greenlet package
 _pf_group_on = os.environ.get("EXL3_PREFILL_GROUP", "0") != "0"
 _pf_group_log = os.environ.get("EXL3_PREFILL_GROUP_LOG", "0") != "0"
+_pf_group_max_tokens = int(os.environ.get("EXL3_PREFILL_GROUP_MAX_TOKENS", 4096))
 if _pf_group_on:
     try:
         import greenlet as _greenlet
@@ -633,15 +634,17 @@ class Generator:
         assert self.draft_cache is None or self.draft_cache.initialized, \
             "Draft cache tensors were never allocated. Construct the draft Cache BEFORE calling draft_model.load()"
 
-        # Dynamic expert placement: a sweep that falls due during a long generation runs here, between two
-        # forward passes, with a small budget, so placement keeps following the conversation instead of
-        # waiting for the queue to drain (EXL3_MOE_CPU_SWAP_MIDSTREAM=0: between generations only)
-        if _swap_midstream and self.active_jobs and \
-                getattr(self.model.config.infer_params, "moe_cpu_swap_pending", False):
-            from ..modules.block_sparse_mlp_cpu import run_pending_swap_sweeps
+        # Dynamic expert placement: advance any async swap sweep in the background (0 ms stall
+        # while H2D/D2H transfers are in flight, brief step-boundary commit when ready) or kick
+        # off a new sweep when pending (EXL3_MOE_CPU_SWAP_MIDSTREAM=0: between generations only)
+        ip = self.model.config.infer_params
+        if _swap_midstream and self.active_jobs and (
+                getattr(ip, "moe_cpu_swap_pending", False) or
+                getattr(ip, "_moe_async_swap", None) is not None):
+            from ..modules.block_sparse_mlp_cpu import step_async_swap_sweep
             with torch.inference_mode():
-                run_pending_swap_sweeps(
-                    self.model.config.infer_params,
+                step_async_swap_sweep(
+                    ip,
                     budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MIDSTREAM_MAX", 96)),
                     learn = False,
                 )
@@ -785,11 +788,13 @@ class Generator:
         if self.recurrent_cache is not None:
             self.recurrent_cache.prune_stranded()
         self.pagetable.defrag()
-        # Dynamic expert placement: apply any pending swap sweep now, with the full budget (iterate()
-        # runs small sweeps mid-stream; a placement change perturbs the logits only slightly, the same
-        # expert computed with different device numerics)
-        from ..modules.block_sparse_mlp_cpu import run_pending_swap_sweeps
-        run_pending_swap_sweeps(self.model.config.infer_params)
+        # Dynamic expert placement: flush any in-flight async swap first, then apply any
+        # pending sweep with the full budget (between generations, placement persisted)
+        from ..modules.block_sparse_mlp_cpu import step_async_swap_sweep, run_pending_swap_sweeps
+        ip = self.model.config.infer_params
+        if getattr(ip, "_moe_async_swap", None) is not None:
+            step_async_swap_sweep(ip, sync = True)
+        run_pending_swap_sweeps(ip)
         malloc_trim()
 
 
@@ -1299,9 +1304,10 @@ class Generator:
             if n >= 32:
                 cand.append((n, job))
         cand.sort(key = lambda c: c[0])
+        cap = min(self.max_chunk_size, _pf_group_max_tokens) if _pf_group_max_tokens > 0 else self.max_chunk_size
         group, total = [], 0
         for n, job in cand:
-            if total + n > self.max_chunk_size:
+            if total + n > cap:
                 break
             group.append(job)
             total += n

@@ -100,6 +100,10 @@ class MoeCpuTuning:
         # tier (bw, vnni, vbmi); the AVX2 and scalar tiers read the native layout.
         # EXL3_MOE_CPU_SWIZZLE=0 restores the native layout.
         self.swizzle = os.environ.get("EXL3_MOE_CPU_SWIZZLE", "1") != "0"
+        # Direct swizzled reconstruct on GPU (ROCm/non-fused): dequantize directly from the
+        # band-swizzled arena layout instead of launching moe_unswizzle_trellis and keeping
+        # native_slots (~64 MB VRAM saved, ~64 GB VRAM R/W eliminated per prefill chunk).
+        self.direct_swizzle = os.environ.get("EXL3_MOE_DIRECT_SWIZZLE", "1") != "0"
 
         # --- GPU-streaming prefill ---
         self.stream_t_explicit = "EXL3_MOE_STREAM_T" in os.environ
@@ -258,9 +262,13 @@ class _HugeArena:
                 flags = MFD_HUGETLB | MFD_HUGE_2MB
             fd = _memfd_create(f"exl3_moe_arena_{len(self.chunks)}", flags)
             try:
-                # Preallocate: a hugetlb memfd without enough reserved pages fails here with
-                # ENOMEM instead of SIGBUS on first touch
-                os.posix_fallocate(fd, 0, size)
+                if self.huge:
+                    # Preallocate: a hugetlb memfd without enough reserved pages fails here with
+                    # ENOMEM instead of SIGBUS on first touch
+                    os.posix_fallocate(fd, 0, size)
+                else:
+                    # Size without eagerly faulting 4K pages before MADV_HUGEPAGE is applied
+                    os.ftruncate(fd, size)
                 m = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
             except OSError as e:
                 os.close(fd)
@@ -556,6 +564,21 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     conn.send(("ok",))
                 except Exception:
                     conn.send(("err", traceback.format_exc()))
+            elif msg[0] == "install_aux_multi":
+                # Batched multi-layer aux update across all swept layers in one IPC round-trip.
+                # msg = (tag, [(layer_idx, [(local expert, [(suh, svh) per projection]), ...]), ...])
+                try:
+                    for layer_idx, entries in msg[1]:
+                        views = layer_views[layer_idx]
+                        for local, aux in entries:
+                            projs = views if len(aux) == 3 else views[1:]
+                            for (suh, svh), plist in zip(aux, projs):
+                                _, v_suh, v_svh, _ = plist[local]
+                                v_suh.copy_(suh)
+                                v_svh.copy_(svh)
+                    conn.send(("ok",))
+                except Exception:
+                    conn.send(("err", traceback.format_exc()))
             elif msg[0] == "quit":
                 break
         worker.join(timeout = 2.0)
@@ -693,6 +716,11 @@ class MoeCpuHost:
                 m = mmap.mmap(fd, size, mmap.MAP_SHARED, mmap.PROT_READ | mmap.PROT_WRITE)
             finally:
                 os.close(fd)
+            if TUNING.arena_hugepage and not TUNING.arena_huge:
+                try:
+                    m.madvise(mmap.MADV_HUGEPAGE)
+                except Exception:
+                    pass
         view = None
         try:
             # count = size // 2: a section opened by name reports its page-rounded size, and
@@ -1186,15 +1214,18 @@ class MoeCpuHost:
         mx = self._max_proj_numel()
         if d is None:
             # Experts arrive band-swizzled when an AVX-512 CPU tier owns them (same rule as the
-            # child's arena rehome, K8 excepted per matrix); the GPU restores the native tile
-            # order into a parallel ring after each DMA
+            # child's arena rehome, K8 excepted per matrix); when direct_swz is active (ROCm
+            # with stream_fused_t == 0), reconstruct handles the band-swizzled layout directly,
+            # saving native_slots (64 MB VRAM) and skipping moe_unswizzle_trellis copies.
             swz = TUNING.swizzle and ext.exl3_moe_cpu_has_avx512_bw()
+            direct_swz = swz and TUNING.direct_swizzle and TUNING.stream_fused_t == 0
             d = dict(
                 vram_slots = [torch.empty(self.wslot_size // 2, dtype = torch.int16, device = device)
                               for _ in range(self.num_wslots)],
                 native_slots = [torch.empty(self.wslot_size // 2, dtype = torch.int16, device = device)
-                                for _ in range(self.num_wslots)] if swz else None,
+                                for _ in range(self.num_wslots)] if (swz and not direct_swz) else None,
                 swz = swz,
+                direct_swz = direct_swz,
                 w_scratch = None,
                 fused_bufs = {},
                 recon = {},
@@ -1217,6 +1248,7 @@ class MoeCpuHost:
             vram_slots = bufs["vram_slots"],
             native_slots = bufs["native_slots"],
             swz = bufs["swz"],
+            direct_swz = bufs["direct_swz"],
             wready_ev = [torch.cuda.Event() for _ in range(self.num_wslots)],
             wconsumed_ev = [torch.cuda.Event() for _ in range(self.num_wslots)],
             wslot_used = [False] * self.num_wslots,
@@ -1260,13 +1292,13 @@ class MoeCpuHost:
         self.sstate[key] = st
         return st
 
-    def _dq_linear(self, x, trellis_view, dims, suh, svh, bias, w_scratch):
+    def _dq_linear(self, x, trellis_view, dims, suh, svh, bias, w_scratch, swizzled = False):
         """reconstruct-path linear: had_in(x * suh) @ W -> had_out * svh (+ bias)"""
         k, n, K = dims
         xh = torch.empty_like(x)
         ext.had_r_128(x, xh, suh, None, 1.0)
         w = w_scratch[:k * n].view(k, n)
-        ext.reconstruct(w, trellis_view, K, False, True)
+        ext.reconstruct(w, trellis_view, K, False, True, swizzled)
         y = torch.empty((x.shape[0], n), dtype = torch.half, device = x.device)
         ext.hgemm(xh, w, y)
         ext.had_r_128(y, y, None, svh, 1.0)
@@ -1303,6 +1335,16 @@ class MoeCpuHost:
         msg = self.conn.recv()
         if msg[0] != "ok":
             raise RuntimeError(f"CPU MoE worker aux install failed: {msg[1] if len(msg) > 1 else msg}")
+
+    def install_expert_aux_multi(self, layer_batches):
+        """Pinned arena: update suh / svh across multiple layers in one pipe round-trip.
+        layer_batches: [(layer_idx, [(local expert, [(suh, svh) CPU tensors per projection]), ...]), ...]."""
+        if not layer_batches:
+            return
+        self.conn.send(("install_aux_multi", layer_batches))
+        msg = self.conn.recv()
+        if msg[0] != "ok":
+            raise RuntimeError(f"CPU MoE worker multi-layer aux install failed: {msg[1] if len(msg) > 1 else msg}")
 
     def install_expert(self, layer_idx, local_idx, keys):
         """Dynamic placement: replace worker expert `local_idx` of `layer_idx` with the
@@ -1377,7 +1419,8 @@ class MoeCpuHost:
                       for p in (("g", "u", "d") if gated else ("u", "d"))}
             recon = BatchReconLayer(
                 pd.get("g"), pd["u"], pd["d"], (False, True), (False, True), (False, True),
-                spec["activation"], spec["act_limit"], device, scales)
+                spec["activation"], spec["act_limit"], device, scales,
+                swizzled = st.get("direct_swz", False))
             st["recon"][layer_idx] = recon
         return recon
 
@@ -1541,7 +1584,7 @@ class MoeCpuHost:
                     ext.exl3_moe_flag_write(self.pinned_free_addr[ws], seq)
 
             with torch.cuda.stream(copy_stream):
-                if st["swz"]:
+                if st["swz"] and not st["direct_swz"]:
                     # Restore the native tile order on the copy stream, one launch per projection
                     # over the whole batch (K8 matrices were never swizzled: plain copy)
                     for name, off in (("g", 0), ("u", gb), ("d", gb + ub)):
@@ -1556,7 +1599,7 @@ class MoeCpuHost:
 
             # Compute the batch on the current stream once the DMA lands
             torch.cuda.current_stream().wait_event(st["wready_ev"][ws])
-            vslot = st["native_slots"][ws] if st["swz"] else st["vram_slots"][ws]
+            vslot = st["native_slots"][ws] if (st["swz"] and not st["direct_swz"]) else st["vram_slots"][ws]
             per_e = [(bi, e, token_sorted[offs[e] : offs[e] + counts_h[e]],
                       weight_sorted[offs[e] : offs[e] + counts_h[e]])
                      for bi, e in enumerate(batch)]
@@ -1674,16 +1717,16 @@ class MoeCpuHost:
                     gy = self._dq_linear(xg, tview(0, pd["g"]), pd["g"],
                                          aux["suh_g"][e], aux["svh_g"][e],
                                          aux["bias_g"][e] if aux.get("bias_g") else None,
-                                         st["w_scratch"])
+                                         st["w_scratch"], swizzled = st["direct_swz"] and pd["g"][2] != 8)
                 uy = self._dq_linear(xg, tview(gb, pd["u"]), pd["u"],
                                      aux["suh_u"][e], aux["svh_u"][e],
                                      aux["bias_u"][e] if aux.get("bias_u") else None,
-                                     st["w_scratch"])
+                                     st["w_scratch"], swizzled = st["direct_swz"] and pd["u"][2] != 8)
                 a = self._act(spec, gy if gated else None, uy) if gated else self._act(spec, None, uy)
                 dy = self._dq_linear(a, tview(gb + ub, pd["d"]), pd["d"],
                                      aux["suh_d"][e], aux["svh_d"][e],
                                      aux["bias_d"][e] if aux.get("bias_d") else None,
-                                     st["w_scratch"])
+                                     st["w_scratch"], swizzled = st["direct_swz"] and pd["d"][2] != 8)
                 out.index_add_(0, idx, dy[:, :h].float() * we)
             st["wconsumed_ev"][ws].record(torch.cuda.current_stream())
 

@@ -936,11 +936,11 @@ __global__ void moe_split_issue_kernel
     int n_cpu = 0, n_skip = 0;
     for (int i = t; i < n; i += blockDim.x)
     {
-        int64_t p = sel[i];
+        const int64_t raw_e = sel[i];
+        int64_t p = raw_e;
         if (map)
         {
-            atomicAdd(&hist[p], 1.0f);
-            p = map[p];
+            p = map[raw_e];
             sel[i] = p;
         }
         int32_t lc = p >= first_cpu ? (int32_t)(p - first_cpu) : -1;
@@ -954,10 +954,13 @@ __global__ void moe_split_issue_kernel
                 const float wj = __half2float(w[row0 + j]);
                 r += (wj > wi) || (wj == wi && row0 + j < i);
             }
+            const bool active_rank = r < tail_rank - 1;
+            if (map && active_rank)
+                atomicAdd(&hist[raw_e], 1.0f);
             if (lc >= 0)
             {
                 n_cpu++;
-                if (r >= tail_rank - 1)
+                if (!active_rank)
                 {
                     n_skip++;
                     lc = -1;
@@ -972,6 +975,8 @@ __global__ void moe_split_issue_kernel
         }
         else
         {
+            if (map)
+                atomicAdd(&hist[raw_e], 1.0f);
             h_sel[i] = lc;
             any |= (lc >= 0);
         }

@@ -52,6 +52,18 @@ PAD_MAX = float(os.environ.get("EXL3_MOE_RECON_PAD", 1.1))
 DETERMINISTIC = os.environ.get("EXL3_MOE_RECON_DET", os.environ.get("EXL3_MOE_FUSED_DET", "1")) != "0"
 # Down projection of the non-slot (index_add) mode in fp16, weights applied in fp32 (EXL3_MOE_RECON_DOWN_HALF=0: fp32 GEMM)
 DOWN_HALF = os.environ.get("EXL3_MOE_RECON_DOWN_HALF", "1") != "0"
+# Native RDNA3 fused EXL3-WMMA batched linear (zero global reconstructed weight slabs)
+FUSED_BMM = os.environ.get("EXL3_RDNA3_FUSED_BMM", "1" if torch.version.hip else "0") != "0"
+FUSED_BMM_MAX_M = int(os.environ.get("EXL3_RDNA3_FUSED_BMM_MAX_M", 256))
+
+
+def _fused_bmm_supported(K, cb):
+    mcg, mul1 = cb
+    if mul1 and not mcg:
+        return K in (1.5, 2, 2.5, 3, 3.5, 4, 5, 6, 7, 8)
+    if mcg and not mul1:
+        return K in (2, 3, 4, 5, 6)
+    return False
 
 # act(g, u) -> a kernels; gateless relu2 rides relu_mul(u, u, a) = relu2(u)
 _ACT_CALLS_GATED = {
@@ -115,7 +127,7 @@ class BatchReconLayer:
     differ between GPU-resident and streamed experts)."""
 
     def __init__(self, dims_g, dims_u, dims_d, cb_g, cb_u, cb_d, activation, act_limit, device,
-                 scales, folded = None, interm_fp32 = False):
+                 scales, folded = None, interm_fp32 = False, swizzled = False):
         # dims: (k, n, K); cb: (mcg, mul1); scales: per projection ("g", "u", "d") a pair of
         # lists of per-expert suh (k) and svh (n) half tensors, stacked here into [E, dim]
         # tables
@@ -142,6 +154,7 @@ class BatchReconLayer:
         # fp32 gate / up outputs (models whose intermediates overflow fp16, e.g. gemma4): the
         # activation kernels take fp32 in and write the fp16 activation the down GEMM consumes
         self.interm_fp32 = interm_fp32
+        self.swizzled = swizzled
         # Per-expert sign vectors. Folded (default): [E] int64 address tables pointing into the
         # caller's own suh/svh tensors, no copy (expert swaps copy_ in place, so the addresses
         # stay valid; a stacked copy cost ~7.5 MiB per 512-expert layer, 180 MiB per device on
@@ -151,9 +164,8 @@ class BatchReconLayer:
         self.scale_ptrs = {}
         for p in ("g", "u", "d") if self.gated else ("u", "d"):
             suh, svh = scales[p]
-            if self.folded:
-                self.scale_ptrs[p] = (_addr_table(suh, device), _addr_table(svh, device))
-            else:
+            self.scale_ptrs[p] = (_addr_table(suh, device), _addr_table(svh, device))
+            if not self.folded:
                 self.scales[p] = (_stacked(suh), _stacked(svh))
 
     def worst_case_bytes(self, assignments: int, slot_mode: bool) -> int:
@@ -193,15 +205,34 @@ class BatchReconLayer:
             ext.had_r_128_batch(y2, y2, None, svh, ids, cmax, 1.0)
         return y
 
+    def _fused_linear(self, x, ptrs, p, ids_d, out_n, K, cb, out_dtype = torch.half, out = None, xh = None, inplace_x = False):
+        """Fused EXL3-WMMA batched linear with zero global weight slab and pointer-table Hadamards"""
+        B, cmax, k = x.shape
+        suh_p, svh_p = self.scale_ptrs[p]
+        xh_buf = x if inplace_x else (xh if xh is not None else torch.empty_like(x))
+        ext.had_r_128_batch_ptrs(
+            x.view(B * cmax, k), xh_buf.view(B * cmax, k),
+            suh_p.index_select(0, ids_d), None, cmax, 1.0,
+        )
+        y = out if out is not None else torch.empty((B, cmax, out_n), dtype = out_dtype, device = x.device)
+        swz = self.swizzled and int(K) != 8
+        ok = ext.exl3_rdna3_fused_bmm(xh_buf, ptrs.contiguous(), y, K, *cb, swz)
+        if not ok:
+            raise RuntimeError(f"exl3_rdna3_fused_bmm rejected shape {(B, cmax, k, out_n)} K={K} cb={cb}")
+        y2 = y.view(B * cmax, out_n)
+        ext.had_r_128_batch_ptrs(y2, y2, None, svh_p.index_select(0, ids_d), cmax, 1.0)
+        return y
+
     def _recon(self, W, ptrs, p, ids_d, K, cb):
         ptrs = ptrs.contiguous()
+        swz = self.swizzled and int(K) != 8
         if self.folded:
             # Per-matrix suh/svh addresses, gathered by expert id
             suh_p, svh_p = self.scale_ptrs[p]
             ext.reconstruct_had_batch(
-                W, ptrs, suh_p.index_select(0, ids_d), svh_p.index_select(0, ids_d), K, *cb)
+                W, ptrs, suh_p.index_select(0, ids_d), svh_p.index_select(0, ids_d), K, *cb, swz)
         else:
-            ext.reconstruct_batch(W, ptrs, K, *cb)
+            ext.reconstruct_batch(W, ptrs, K, *cb, swz)
 
     def set_static_pointers(self, ptrs_g, ptrs_u, ptrs_d):
         """Resident experts: [E] int64 device tensors of trellis addresses per projection"""
@@ -260,23 +291,42 @@ class BatchReconLayer:
         w = w_ext.index_select(0, src)
         x = y_ext.index_select(0, tok).view(B, cmax, ku)
 
-        # Gate / up. Weight scratch is prefill-shaped and comes from the caching allocator per
-        # call (the down projection reuses the gate slab, which is dead after the activation)
+        # Gate / up. When FUSED_BMM is active for this shape & codebook, skip allocating Wu/scratch1
+        # entirely and fuse EXL3 dequant directly into Wave32 WMMA register fragments.
         kg, ng = (self.dims_g[0], self.dims_g[1]) if self.gated else (0, 0)
-        scratch1 = torch.empty(B * max(kg * ng, kd * nd), dtype = torch.half, device = dev)
         idt = torch.float if self.interm_fp32 else torch.half
-        Wu = torch.empty((B, ku, nu), dtype = torch.half, device = dev)
-        self._recon(Wu, ptr_u, "u", ids_d, Ku, self.cb_u)
-        u = self._linear(x, Wu, "u", ids_d, nu, out_dtype = idt)
-        del Wu
-        if self.gated:
-            Kg = self.dims_g[2]
-            Wg = scratch1[:B * kg * ng].view(B, kg, ng)
-            self._recon(Wg, ptr_g, "g", ids_d, Kg, self.cb_g)
-            g = self._linear(x, Wg, "g", ids_d, ng, out_dtype = idt)
-            g2, u2 = g.view(B * cmax, ng), u.view(B * cmax, nu)
+        use_fused = (
+            FUSED_BMM
+            and (FUSED_BMM_MAX_M <= 0 or cmax <= FUSED_BMM_MAX_M)
+            and (ku & 127) == 0 and (nu & 127) == 0 and (kd & 127) == 0 and (nd & 127) == 0
+            and _fused_bmm_supported(Ku, self.cb_u)
+            and (not self.gated or _fused_bmm_supported(self.dims_g[2], self.cb_g))
+            and _fused_bmm_supported(Kd, self.cb_d)
+        )
+        if use_fused:
+            xh = torch.empty_like(x)
+            u = self._fused_linear(x, ptr_u, "u", ids_d, nu, Ku, self.cb_u, out_dtype = idt, xh = xh)
+            if self.gated:
+                Kg = self.dims_g[2]
+                g = self._fused_linear(x, ptr_g, "g", ids_d, ng, Kg, self.cb_g, out_dtype = idt, xh = xh)
+                g2, u2 = g.view(B * cmax, ng), u.view(B * cmax, nu)
+            else:
+                g2 = u2 = u.view(B * cmax, nu)
+            del xh
         else:
-            g2 = u2 = u.view(B * cmax, nu)
+            scratch1 = torch.empty(B * max(kg * ng, kd * nd), dtype = torch.half, device = dev)
+            Wu = torch.empty((B, ku, nu), dtype = torch.half, device = dev)
+            self._recon(Wu, ptr_u, "u", ids_d, Ku, self.cb_u)
+            u = self._linear(x, Wu, "u", ids_d, nu, out_dtype = idt)
+            del Wu
+            if self.gated:
+                Kg = self.dims_g[2]
+                Wg = scratch1[:B * kg * ng].view(B, kg, ng)
+                self._recon(Wg, ptr_g, "g", ids_d, Kg, self.cb_g)
+                g = self._linear(x, Wg, "g", ids_d, ng, out_dtype = idt)
+                g2, u2 = g.view(B * cmax, ng), u.view(B * cmax, nu)
+            else:
+                g2 = u2 = u.view(B * cmax, nu)
         if self.interm_fp32:
             a = torch.empty((B * cmax, nu), dtype = torch.half, device = dev)
             self.act_call(g2, u2, a, self.act_limit)
@@ -287,25 +337,37 @@ class BatchReconLayer:
             del g
 
         # Down: fp32 output, as the per-expert DQ path (hgemm into fp32, fp32 output Hadamard)
-        Wd = scratch1[:B * kd * nd].view(B, kd, nd)
-        self._recon(Wd, ptr_d, "d", ids_d, Kd, self.cb_d)
+        if not use_fused:
+            Wd = scratch1[:B * kd * nd].view(B, kd, nd)
+            self._recon(Wd, ptr_d, "d", ids_d, Kd, self.cb_d)
         # Slot mode: the down projection lands straight in the layer scratch, unweighted; the
         # caller's exl3_moe_gather sums each token's slots in k order (deterministic, one launch
         # per layer, no copy). Otherwise accumulate here
         if out_slab is not None:
             assert nd == out_slab.shape[1], "slot scratch width must match the down projection"
-            self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float, out = out_slab.view(B, cmax, nd))
+            if use_fused:
+                self._fused_linear(u, ptr_d, "d", ids_d, nd, Kd, self.cb_d, out_dtype = torch.float, out = out_slab.view(B, cmax, nd), inplace_x = True)
+            else:
+                self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float, out = out_slab.view(B, cmax, nd))
             return
         if DOWN_HALF and not DETERMINISTIC:
             # fp16 down output (the per-expert DQ path's precision): rocBLAS picks matrix-core kernels for the
             # half-output GEMM, not the SIMD one it uses for fp32 output (1.3-2.6x at these shapes); the routing
             # weight multiply promotes to fp32 for the accumulation
-            d = self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.half)
+            d = (
+                self._fused_linear(u, ptr_d, "d", ids_d, nd, Kd, self.cb_d, out_dtype = torch.half, inplace_x = True)
+                if use_fused else
+                self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.half)
+            )
             d2 = d.view(B * cmax, nd)
             ho = out_ext.shape[1]
             out_ext.index_add_(0, tok, d2[:, :ho] * w.float().unsqueeze(1))
             return
-        d = self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float)
+        d = (
+            self._fused_linear(u, ptr_d, "d", ids_d, nd, Kd, self.cb_d, out_dtype = torch.float, inplace_x = True)
+            if use_fused else
+            self._linear(u, Wd, "d", ids_d, nd, out_dtype = torch.float)
+        )
         d2 = d.view(B * cmax, nd)
         ho = out_ext.shape[1]
         if DETERMINISTIC:

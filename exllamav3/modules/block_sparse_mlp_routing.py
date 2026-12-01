@@ -16,17 +16,17 @@ from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 ROUTING_CACHE_ROWS = 128
 
 
-def _routing_buffers(cfg, bsz, device):
+def _routing_buffers(cfg, bsz, device, cached: bool = True):
     """Router outputs for a multi-row call: (router_logits (bsz, E) half, selected_experts
     (bsz, K) long, routing_weights (bsz, K) half). Decode/MTP-class row counts (verify windows,
     small batches: up to ROUTING_CACHE_ROWS) take bucketed workspaces from the per-device static
     cache, shared by every MoE layer on the device: a layer's routing outputs are consumed by
     its own expert compute (and offload/broadcast hand-offs) before the next layer routes on the
     same stream, so one set per device suffices and nearby row counts share a backing instead
-    of one static per shape. Prefill-sized calls allocate per call (not CPU-bound, and the
-    static cache is meant to hold only small buffers)."""
+    of one static per shape. Prefill-sized calls (and grouped-prefill greenlets, cached=False)
+    allocate per call so concurrent greenlets cannot alias each other's selections across a yield."""
     E, K = cfg.num_experts, cfg.num_experts_per_tok
-    if bsz <= ROUTING_CACHE_ROWS:
+    if cached and bsz <= ROUTING_CACHE_ROWS:
         ws = lambda numel, dtype, tag: g_tensor_cache.get_bucketed(device, numel, dtype, tag)
     else:
         ws = lambda numel, dtype, tag: torch.empty((numel,), dtype = dtype, device = device)
@@ -115,7 +115,8 @@ def routing_std(bsz, cfg, y, params):
                 routing_weights *= cfg.per_expert_scale.unsqueeze(0)
             return selected_experts, routing_weights
         else:
-            router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+            cached = not (params is not None and params.get("pf_group") is not None)
+            router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device, cached = cached)
             _gate_t(cfg)
             ext.routing_std(
                 y,
@@ -153,7 +154,8 @@ def routing_std_bias(bsz, cfg, y, params):
         router_logits, selected_experts, routing_weights = \
             cfg.router_logits_bsz1, cfg.selected_experts_bsz1, cfg.routing_weights_bsz1
     else:
-        router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+        cached = not (params is not None and params.get("pf_group") is not None)
+        router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device, cached = cached)
     ext.routing_std(
         y,
         cfg.gate_tensor,
@@ -240,7 +242,8 @@ def routing_dots(bsz, cfg, y, params):
                 .repeat((bsz, 1))
             )
         else:
-            router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+            cached = not (params is not None and params.get("pf_group") is not None)
+            router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device, cached = cached)
             _gate_t(cfg)
             ext.routing_ds3_nogroup(
                 y,
@@ -290,7 +293,7 @@ def _esb_vl_h(cfg):
     return cfg.e_score_bias_vl_h
 
 
-def _routing_sqrtsp_vl(cfg, y, vl, hash_sel):
+def _routing_sqrtsp_vl(cfg, y, vl, hash_sel, cached: bool = True):
     """sqrtsp routing for a chunk with image rows (reference Gate.forward): image rows select
     top-k on scores + bias_vl; text rows use the hash table selection when given (hash layers),
     else scores + bias. Weights: raw scores over the selected set, normalized, times
@@ -301,7 +304,7 @@ def _routing_sqrtsp_vl(cfg, y, vl, hash_sel):
     vl_col = vl.unsqueeze(-1)
 
     def topk_with(bias_h):
-        logits, sel, w = _routing_buffers(cfg, bsz, y.device)
+        logits, sel, w = _routing_buffers(cfg, bsz, y.device, cached = cached)
         ext.routing_ds3_nogroup(
             y, cfg.gate_tensor, logits, bias_h, sel, w, cfg.routed_scaling_factor,
             cfg.gate_tensor_t, ROUTING_ACT_SQRTSP, cfg.gate_i8, cfg.gate_sb,
@@ -312,7 +315,7 @@ def _routing_sqrtsp_vl(cfg, y, vl, hash_sel):
     if hash_sel is None:
         sel_tx, w_tx = topk_with(_esb_h(cfg))
     else:
-        logits, _, w_tx = _routing_buffers(cfg, bsz, y.device)
+        logits, _, w_tx = _routing_buffers(cfg, bsz, y.device, cached = cached)
         sel_tx = hash_sel.long()
         ext.routing_sel_norm(
             y, cfg.gate_tensor, logits, sel_tx, w_tx, cfg.routed_scaling_factor,
@@ -338,16 +341,17 @@ def routing_sqrtsp(bsz, cfg, y, params):
             .repeat((bsz, 1))
         )
         return selected_experts, routing_weights
+    cached = not (params is not None and params.get("pf_group") is not None)
     vl = _vl_rows(cfg, params, bsz, y.device)
     if vl is not None:
-        return _routing_sqrtsp_vl(cfg, y, vl, None)
+        return _routing_sqrtsp_vl(cfg, y, vl, None, cached = cached)
     _gate_t(cfg)
     if bsz == 1:
         router_logits = cfg.router_logits_bsz1
         selected_experts = cfg.selected_experts_bsz1
         routing_weights = cfg.routing_weights_bsz1
     else:
-        router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device)
+        router_logits, selected_experts, routing_weights = _routing_buffers(cfg, bsz, y.device, cached = cached)
     ext.routing_ds3_nogroup(
         y,
         cfg.gate_tensor,
@@ -376,20 +380,21 @@ def routing_sqrtsp_hash(bsz, cfg, y, params):
     input_ids = get_for_device(params, "input_ids", cfg.tid2eid.device).reshape(-1)
     assert input_ids.shape[0] == bsz, \
         f"hash routing: {bsz} hidden rows but {input_ids.shape[0]} input ids"
+    cached = not (params is not None and params.get("pf_group") is not None)
     vl = _vl_rows(cfg, params, bsz, y.device)
     if vl is not None:
         # Image rows are outside the table: look up token 0 for them (discarded) and route
         # them by top-k with the vision bias, as the reference does
         safe_ids = torch.where(to_device(vl, input_ids.device), torch.zeros_like(input_ids), input_ids)
         hash_sel = to_device(cfg.tid2eid[safe_ids], y.device).long()
-        return _routing_sqrtsp_vl(cfg, y, vl, hash_sel)
+        return _routing_sqrtsp_vl(cfg, y, vl, hash_sel, cached = cached)
     selected_experts = to_device(cfg.tid2eid[input_ids], y.device).long()
     _gate_t(cfg)
     if bsz == 1:
         routing_weights = cfg.routing_weights_bsz1
         router_logits = cfg.router_logits_bsz1
     else:
-        router_logits, _, routing_weights = _routing_buffers(cfg, bsz, y.device)
+        router_logits, _, routing_weights = _routing_buffers(cfg, bsz, y.device, cached = cached)
     ext.routing_sel_norm(
         y,
         cfg.gate_tensor,

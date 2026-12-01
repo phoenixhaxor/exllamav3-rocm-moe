@@ -800,3 +800,40 @@ Set `EXL3_NGRAM_CACHE_MB=0` to disable the row cache.
 
 Sleep duration in microseconds for CPU MoE worker threads after `> 55 ms` of complete inactivity
 (65,536 `PAUSE` spins + 1,024 short `50 us` naps), allowing CPU CCDs to enter deep C-states when idle.
+
+### `EXL3_RDNA3_FUSED_BMM` (default: `1` on ROCm), `EXL3_RDNA3_FUSED_BMM_MAX_M` (default: `256`)
+
+Enables the fused RDNA3 Wave32 EXL3 dequant + WMMA batched linear kernel (`quant/exl3_rdna3_fused_wmma.cu`)
+and pointer-table batched Hadamard (`had_r_128_batch_ptrs`) inside `BatchReconLayer`, eliminating
+intermediate `Wu` / `scratch1` weight slabs during prefill up to `cmax <= EXL3_RDNA3_FUSED_BMM_MAX_M`
+(`0` disables and falls back to `reconstruct_had_batch + hgemm_batched`).
+
+### `EXL3_RDNA3_QSA_MIN_R` (default: `2`)
+
+Minimum batch row count `R` routed to native RDNA3 Wave32 QSA sparse attention; single-row `R=1`
+decode uses the Triton path (`qsa_triton.py`) unless lowered to `1`.
+
+### `EXL3_MOE_WATERFILL` (default: `1`), `EXL3_MOE_WATERFILL_MIN_FRAC` / `EXL3_MOE_WATERFILL_MAX_FRAC` (defaults: `0.5` / `1.5`)
+
+Redistributes each layer's CPU/GPU expert split non-uniformly across homogeneous MoE layer groups from
+routing statistics (`expert_stats*.json`) while strictly conserving total VRAM slots across the group.
+
+### `EXL3_MOE_DIRECT_SWIZZLE` (default: `1`)
+
+Decodes band-swizzled CPU-streamed trellis blocks directly inside `reconstruct*` and
+`exl3_rdna3_fused_bmm` kernels (`swizzled=True`), skipping `moe_unswizzle_trellis` and freeing the
+`native_slots` VRAM mirror on ROCm.
+
+### `EXL3_PREFILL_GROUP_MAX_TOKENS` (default: `4096`)
+
+Upper bound on combined tokens grouped in a single `EXL3_PREFILL_GROUP=1` greenlet round in
+`Generator._prefill_group_select`, bounding concurrent transient VRAM at long contexts (`<= 0` falls
+back to `max_chunk_size`).
+
+### `EXL3_MOE_ASYNC_SWAP` (default: `1`), `EXL3_MOE_ASYNC_SWAP_BATCH` (default: `12`)
+
+Stages pinned-arena dynamic expert swaps (H2D unswizzle + D2H swizzle bounce buffers) asynchronously
+on a dedicated background CUDA stream in micro-batches of `EXL3_MOE_ASYNC_SWAP_BATCH` experts while
+decode continues concurrently, committing at step boundaries via a single batched
+`install_expert_aux_multi` worker IPC per host (`0` restores synchronous per-layer sweeps).
+

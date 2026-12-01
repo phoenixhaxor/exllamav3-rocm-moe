@@ -34,3 +34,13 @@ void had_r_128_batch
     int rows_per_expert,
     const float scale
 );
+
+void had_r_128_batch_ptrs
+(
+    const at::Tensor& input,
+    const at::Tensor& output,
+    const c10::optional<at::Tensor>& pre_ptrs,
+    const c10::optional<at::Tensor>& post_ptrs,
+    int rows_per_expert,
+    const float scale
+);

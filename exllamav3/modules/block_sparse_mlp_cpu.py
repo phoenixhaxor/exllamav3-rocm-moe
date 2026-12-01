@@ -1,12 +1,15 @@
 from __future__ import annotations
 from typing_extensions import override
 import os
+import re
 import torch
 from ..ext import exllamav3_ext as ext
 
 # Kernel-fused issue/collect for decode-size split jobs (EXL3_MOE_SPLIT_FUSED=0 restores the
 # cudaMemcpyAsync path for A/B testing)
 _split_fused = os.environ.get("EXL3_MOE_SPLIT_FUSED", "1") != "0"
+_async_swap_enable = os.environ.get("EXL3_MOE_ASYNC_SWAP", "1") != "0"
+_async_swap_batch = max(1, int(os.environ.get("EXL3_MOE_ASYNC_SWAP_BATCH", 12)))
 
 # EXL3_SPLIT_PROF=1: CUDA-event brackets around the fused issue enqueue and the collect
 # wait+readback, reported as stream-time percentiles every ~2048 brackets. The collect
@@ -48,6 +51,321 @@ cpu_unload. The worker process itself lives in model/moe_cpu_host.py.
 """
 
 
+def _plain_cpu_copy(t: torch.Tensor) -> torch.Tensor:
+    out = torch.empty(t.shape, dtype = t.dtype)
+    out.copy_(t)
+    return out
+
+
+def _arena_fast_path_eligible(m) -> bool:
+    host = getattr(m, "cpu_host", None)
+    li = getattr(m, "cpu_layer_idx", None)
+    if host is None or not getattr(host, "pinned", False) or li is None:
+        return False
+    if li >= len(host.layer_blocks) or host.layer_blocks[li] is None:
+        return False
+    aux = host.aux.get(li)
+    if not aux or any(aux.get(n) is None for n in ("suh_u", "svh_u", "suh_d", "svh_d")):
+        return False
+    if getattr(m, "gated", False) and (aux.get("suh_g") is None or aux.get("svh_g") is None):
+        return False
+    if any(getattr(l.inner, "bias", None) is not None for l in m.ups + m.downs):
+        return False
+    return True
+
+
+def _plan_swap_candidates(reg, budget: int):
+    """Batch map/hist D2H copies across all split layers (1 sync per device instead of 96 serial syncs)
+    and compute non-conflicting (r_cold, r_hot, slot, local) swap candidates."""
+    per_layer = max(1, -(-budget // len(reg)))
+    devs = sorted({m.device.index for m in reg if m.device is not None})
+    # Staged pinned copies in stream order, then one synchronize per device
+    host_bufs = []
+    for m in reg:
+        mp_h = torch.empty(m._split_map.shape, dtype = torch.long, pin_memory = True)
+        hist_h = torch.empty(m._split_hist.shape, dtype = torch.float, pin_memory = True)
+        mp_h.copy_(m._split_map, non_blocking = True)
+        hist_h.copy_(m._split_hist, non_blocking = True)
+        m._split_hist.mul_(0.5)
+        host_bufs.append((m, mp_h, hist_h))
+    for d in devs:
+        torch.cuda.synchronize(d)
+
+    mps = {}
+    pairs = []
+    for m, mp_h, hist_h in host_bufs:
+        mps[id(m)] = (m, mp_h)
+        first = m.cpu_split_first
+        fast = getattr(m.cpu_host, "pinned", False)
+        hyst = float(os.environ.get("EXL3_MOE_CPU_SWAP_HYST", 1.25 if fast else 2.0))
+        floor = float(os.environ.get("EXL3_MOE_CPU_SWAP_FLOOR", 2.0 if fast else 8.0)) \
+            * float(hist_h.sum()) / m.num_experts
+        mp_l = mp_h.tolist()
+        hist_l = hist_h.tolist()
+        head = [(hist_l[r], r) for r in range(m.num_experts) if mp_l[r] < first]
+        tail = [(hist_l[r], r) for r in range(m.num_experts) if mp_l[r] >= first]
+        head.sort()
+        tail.sort(reverse = True)
+
+        spec = m.cpu_host.specs[m.cpu_layer_idx]
+        exp_b = spec["expert_bytes"]
+        gpu = ([m.gates] if m.gated else []) + [m.ups, m.downs]
+        nswaps = 0
+        for (c_cold, r_cold), (c_hot, r_hot) in zip(head, tail):
+            if nswaps >= per_layer or c_hot < max(hyst * max(c_cold, 1.0), floor):
+                break
+            slot = int(mp_l[r_cold])
+            local = int(mp_l[r_hot]) - first
+            dst = [lst[slot].inner for lst in gpu]
+            if sum(d.trellis.numel() * 2 for d in dst) != exp_b:
+                continue
+            pairs.append((m, r_cold, r_hot, slot, local))
+            nswaps += 1
+    return mps, pairs
+
+
+def _enqueue_async_microbatch(st, pairs, wait_default: bool = False):
+    """Stage up to _async_swap_batch swaps on a dedicated background CUDA copy stream without
+    mutating live weight slots, _split_map, or the worker arena."""
+    swz = _moe_arena_swizzle()
+    by_dev = {}
+    for item in pairs:
+        m = item[0]
+        dev_idx = m.device.index if m.device is not None else m.ups[0].inner.trellis.device.index
+        by_dev.setdefault(dev_idx, []).append(item)
+
+    st["staged"] = []
+    st["events"] = {}
+    for dev_idx, dev_pairs in by_dev.items():
+        swap_stream = st["streams"].get(dev_idx)
+        if swap_stream is None:
+            swap_stream = torch.cuda.Stream(device = dev_idx)
+            st["streams"][dev_idx] = swap_stream
+        if wait_default:
+            default_ev = torch.cuda.Event()
+            default_ev.record(torch.cuda.current_stream(dev_idx))
+            swap_stream.wait_event(default_ev)
+
+        with torch.cuda.device(dev_idx), torch.cuda.stream(swap_stream):
+            max_half = max(m.cpu_host.specs[m.cpu_layer_idx]["expert_bytes"] // 2 for m, *_ in dev_pairs)
+            cold_blk = torch.empty(max_half, dtype = torch.int16, device = dev_idx)
+            for m, r_cold, r_hot, slot, local in dev_pairs:
+                host = m.cpu_host
+                li = m.cpu_layer_idx
+                exp_b = host.specs[li]["expert_bytes"]
+                ci, off = host.layer_blocks[li][local]
+                arena_view = host.arena_views[ci][off // 2 : (off + exp_b) // 2]
+                names = (["g"] if m.gated else []) + ["u", "d"]
+                gpu = ([m.gates] if m.gated else []) + [m.ups, m.downs]
+                dst = [lst[slot].inner for lst in gpu]
+                aux = host.aux[li]
+
+                hot_swz = arena_view.to(dev_idx, non_blocking = True)
+                hot_unswz = []
+                cold_aux_pin = []
+                cb_view = cold_blk[:exp_b // 2]
+                pos = 0
+                for n, d in zip(names, dst):
+                    t = d.trellis
+                    tk, tn, ps = t.shape
+                    nel = t.numel()
+                    sw = swz and ps // 16 != 8
+                    ht = torch.empty_like(t)
+                    cb = cb_view[pos : pos + nel]
+                    if sw:
+                        cb.view(tn // 8, tk, 8, ps).copy_(t.view(tk, tn // 8, 8, ps).permute(1, 0, 2, 3))
+                        ht.view(tk, tn // 8, 8, ps).copy_(hot_swz[pos : pos + nel].view(tn // 8, tk, 8, ps).permute(1, 0, 2, 3))
+                    else:
+                        cb.copy_(t.view(-1))
+                        ht.view(-1).copy_(hot_swz[pos : pos + nel])
+                    hot_unswz.append(ht)
+                    psuh = torch.empty(d.suh.shape, dtype = d.suh.dtype, pin_memory = True)
+                    psvh = torch.empty(d.svh.shape, dtype = d.svh.dtype, pin_memory = True)
+                    psuh.copy_(d.suh, non_blocking = True)
+                    psvh.copy_(d.svh, non_blocking = True)
+                    cold_aux_pin.append((psuh, psvh))
+                    pos += nel
+                del hot_swz
+                host_cold_bounce = torch.empty(exp_b // 2, dtype = torch.int16, pin_memory = True)
+                host_cold_bounce.copy_(cb_view, non_blocking = True)
+                st["staged"].append((
+                    m, r_cold, r_hot, slot, local, hot_unswz, host_cold_bounce,
+                    cold_aux_pin, arena_view, dst, aux, names,
+                ))
+            ev = torch.cuda.Event()
+            ev.record(swap_stream)
+            st["events"][dev_idx] = ev
+
+
+def _commit_async_microbatch(st, reg, verify: bool = False) -> int:
+    """Commit already-transferred staged experts at a step boundary after a single quiesce."""
+    staged = st["staged"]
+    if not staged:
+        return 0
+    for ev in st["events"].values():
+        ev.synchronize()
+    st["events"] = {}
+    for d in sorted({m.device.index for m in reg if m.device is not None}):
+        torch.cuda.synchronize(d)
+    if os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"):
+        for h in {id(m.cpu_host): m.cpu_host for m in reg}.values():
+            assert int(h.v_jobs_head[0]) == int(h.v_jobs_tail[0]), \
+                "async swap commit: job ring not drained after all-device sync"
+
+    host_batches = {}
+    touched = []
+    touched_mods = {}
+    mps = st["mps"]
+    for (
+        m, r_cold, r_hot, slot, local, hot_unswz, host_cold_bounce,
+        cold_aux_pin, arena_view, dst, aux, names,
+    ) in staged:
+        for n, d, ht in zip(names, dst, hot_unswz):
+            d.trellis.copy_(ht)
+            a_suh, a_svh = aux["suh_" + n][local], aux["svh_" + n][local]
+            tmp_suh = d.suh.clone()
+            tmp_svh = d.svh.clone()
+            d.suh.copy_(a_suh)
+            d.svh.copy_(a_svh)
+            a_suh.copy_(tmp_suh)
+            a_svh.copy_(tmp_svh)
+        arena_view.copy_(host_cold_bounce)
+
+        host_batches.setdefault(id(m.cpu_host), (m.cpu_host, {}))[1].setdefault(m.cpu_layer_idx, []).append(
+            (local, [(_plain_cpu_copy(a), _plain_cpu_copy(b)) for a, b in cold_aux_pin])
+        )
+        _, mp = mps[id(m)]
+        mp[r_cold], mp[r_hot] = int(mp[r_hot]), slot
+        touched.append((m, r_cold, r_hot, tuple(dst), arena_view))
+        touched_mods[id(m)] = m
+
+    for host, by_layer in host_batches.values():
+        host.install_expert_aux_multi(list(by_layer.items()))
+
+    for mid, m in touched_mods.items():
+        _, mp = mps[mid]
+        if verify:
+            assert mp.sort().values.equal(torch.arange(m.num_experts)), \
+                f"{m.key}: placement map is not a permutation after async swap"
+        m._split_map.copy_(mp.to(m._split_map.device))
+
+    if verify:
+        swz = _moe_arena_swizzle()
+        for m, r_cold, r_hot, dst, arena_view in touched:
+            stc = m.config.stc
+            full = m._split_full
+            fl = ([full[0]] if m.gated else []) + [full[1], full[2]]
+            pos = 0
+            for lst, d in zip(fl, dst):
+                k_hot, k_cold = lst[r_hot].key, lst[r_cold].key
+                for tn_, live in (("trellis", d.trellis), ("suh", d.suh), ("svh", d.svh)):
+                    fresh = stc.get_tensor(k_hot + "." + tn_, live.device, float2half = tn_ != "trellis")
+                    assert torch.equal(fresh, live), f"async swap verify failed (GPU): {k_hot}.{tn_}"
+                ref = stc.get_tensor(k_cold + ".trellis", torch.device("cpu"))
+                tk, tn, ps = ref.shape
+                if swz and ps // 16 != 8:
+                    ref = ref.view(tk, tn // 8, 8, ps).permute(1, 0, 2, 3).contiguous()
+                nel = ref.numel()
+                assert torch.equal(ref.view(-1), arena_view[pos : pos + nel]), \
+                    f"async swap verify failed (arena): {k_cold}"
+                pos += nel
+
+    st["staged"] = []
+    st["committed_total"] += len(staged)
+    return len(staged)
+
+
+@torch.inference_mode()
+def step_async_swap_sweep(infer_params, budget = None, learn: bool = False, sync: bool = False) -> int:
+    """Advance or initiate a zero-stall asynchronous expert swap sweep:
+    - Phase A (pending, no active state): plan across all layers and launch H2D/D2H transfers
+      for the first <= _async_swap_batch experts on a background CUDA stream (0 ms stall).
+    - Phase B (active state): if transfers are still in flight (and sync=False), return 0 with
+      0 ms stall; once ready, quiesce once across all devices, apply fast D2D/RAM commits +
+      1 batched install_expert_aux_multi IPC, and immediately stage the next micro-batch."""
+    if not _async_swap_enable:
+        if getattr(infer_params, "moe_cpu_swap_pending", False):
+            run_pending_swap_sweeps(infer_params, budget = budget, learn = learn)
+        return 0
+
+    reg = getattr(infer_params, "moe_cpu_swap_modules", None)
+    if not reg:
+        infer_params.moe_cpu_swap_pending = False
+        infer_params._moe_async_swap = None
+        return 0
+
+    import time
+    verify = bool(os.environ.get("EXL3_MOE_CPU_SWAP_VERIFY"))
+    debug = bool(os.environ.get("EXL3_MOE_CPU_SWAP_DEBUG"))
+    st = getattr(infer_params, "_moe_async_swap", None)
+
+    if st is None:
+        if not getattr(infer_params, "moe_cpu_swap_pending", False):
+            return 0
+        if not all(_arena_fast_path_eligible(m) for m in reg):
+            run_pending_swap_sweeps(infer_params, budget = budget, learn = learn)
+            return 0
+        infer_params.moe_cpu_swap_pending = False
+        reg[0]._split_sweep_layer_reset()
+        for d in sorted({m.device.index for m in reg if m.device is not None}):
+            torch.cuda.synchronize(d)
+        if learn:
+            _learn_placement(reg)
+        if budget is None:
+            budget = int(os.environ.get("EXL3_MOE_CPU_SWAP_MAX", 384))
+        t0 = time.perf_counter()
+        mps, pairs = _plan_swap_candidates(reg, budget)
+        if not pairs:
+            return 0
+        streams = getattr(infer_params, "_moe_swap_streams", None)
+        if streams is None:
+            streams = {}
+            infer_params._moe_swap_streams = streams
+        batch = pairs[:_async_swap_batch]
+        rem = pairs[_async_swap_batch:]
+        st = {
+            "streams": streams,
+            "staged": [],
+            "events": {},
+            "remaining": rem,
+            "mps": mps,
+            "committed_total": 0,
+            "commit_time": 0.0,
+            "t0": t0,
+        }
+        infer_params._moe_async_swap = st
+        _enqueue_async_microbatch(st, batch, wait_default = False)
+        if not sync:
+            return 0
+
+    committed_now = 0
+    while st is not None:
+        if not sync and any(not ev.query() for ev in st["events"].values()):
+            return committed_now
+        tc0 = time.perf_counter()
+        committed_now += _commit_async_microbatch(st, reg, verify = verify)
+        st["commit_time"] += time.perf_counter() - tc0
+        if st["remaining"]:
+            nxt = st["remaining"][:_async_swap_batch]
+            del st["remaining"][:_async_swap_batch]
+            _enqueue_async_microbatch(st, nxt, wait_default = not sync)
+            if not sync:
+                return committed_now
+        else:
+            total = st["committed_total"]
+            dt_wall = time.perf_counter() - st["t0"]
+            dt_commit = st["commit_time"]
+            infer_params._moe_async_swap = None
+            st = None
+            if total and debug:
+                print(
+                    f" -- async expert swap sweep: {total} swaps, "
+                    f"commit {dt_commit * 1000:.1f} ms across {dt_wall:.2f} s wall",
+                    flush = True,
+                )
+    return committed_now
+
+
 @torch.inference_mode()
 def run_pending_swap_sweeps(infer_params, budget = None, learn = True):
     """Run any pending dynamic-placement sweep (see BlockSparseMLP._split_swap_tick). Called
@@ -56,12 +374,18 @@ def run_pending_swap_sweeps(infer_params, budget = None, learn = True):
     histogram and the arena slots in place, and those are inference tensors (allocated under
     inference mode at load), so it must itself run under inference mode: the generator's
     cancel() and clear_queue() paths reach here outside any forward (issue #329)."""
+    if getattr(infer_params, "_moe_async_swap", None) is not None:
+        step_async_swap_sweep(infer_params, sync = True)
     if not getattr(infer_params, "moe_cpu_swap_pending", False):
         return
-    infer_params.moe_cpu_swap_pending = False
     reg = getattr(infer_params, "moe_cpu_swap_modules", None)
     if not reg:
+        infer_params.moe_cpu_swap_pending = False
         return
+    if _async_swap_enable and all(_arena_fast_path_eligible(m) for m in reg):
+        step_async_swap_sweep(infer_params, budget = budget, learn = learn, sync = True)
+        return
+    infer_params.moe_cpu_swap_pending = False
     reg[0]._split_sweep_layer_reset()
     # Quiesce every device holding a split layer, not just the current one: with a
     # multi-GPU layer split, worker jobs are issued from each device's stream, and their
@@ -135,6 +459,61 @@ def _learn_placement(reg):
         pass
 
 
+def compute_waterfill_splits(
+    group_stats: dict[str, list],
+    base_split_k: int,
+    num_experts: int,
+    min_frac: float = 0.5,
+    max_frac: float = 1.5,
+) -> tuple[dict[str, int], dict]:
+    """
+    Globally optimal non-uniform GPU/CPU expert split allocation across a layer group
+    for fixed total VRAM budget L * (num_experts - base_split_k).
+    Returns (per_layer_cpu_split, summary_info).
+    """
+    valid_keys = [k for k, v in sorted(group_stats.items()) if isinstance(v, list) and len(v) == num_experts and sum(v) > 0]
+    L = len(valid_keys)
+    if L < 2 or base_split_k <= 0 or base_split_k >= num_experts:
+        return {k: base_split_k for k in valid_keys}, {}
+
+    G = num_experts - base_split_k
+    total_G = L * G
+    g_min = min(G, max(16, int(round(G * min_frac))))
+    g_max = max(G, min(num_experts - 16, int(round(G * max_frac))))
+
+    probs = []
+    unif_hit = 0.0
+    for k in valid_keys:
+        v = sorted(group_stats[k], reverse = True)
+        s = float(sum(v))
+        p = [float(x) / s for x in v]
+        probs.append(p)
+        unif_hit += sum(p[:G])
+
+    alloc = [g_min] * L
+    rem = total_G - L * g_min
+    cands = []
+    for li, p in enumerate(probs):
+        for r in range(g_min, g_max):
+            cands.append((p[r], li))
+    cands.sort(reverse = True)
+    for _, li in cands[:rem]:
+        alloc[li] += 1
+    assert sum(alloc) == total_G
+
+    wf_hit = sum(sum(probs[li][:alloc[li]]) for li in range(L))
+    split_map = {k: num_experts - alloc[li] for li, k in enumerate(valid_keys)}
+    info = {
+        "layers": L,
+        "total_g": total_G,
+        "g_min": min(alloc),
+        "g_max": max(alloc),
+        "unif_hit": unif_hit / L,
+        "wf_hit": wf_hit / L,
+    }
+    return split_map, info
+
+
 class BlockSparseMLP_CPU:
 
     def _cpu_init_state(self):
@@ -200,8 +579,57 @@ class BlockSparseMLP_CPU:
             self.num_local_experts == self.num_experts and self.routing_first is None and
             (self.activation_fn in ("silu", "gelu", "swiglu_oai") if self.gated else self.activation_fn == "relu2")
         ):
+            if not split_layers:
+                split_k = self._waterfill_split_for_layer(split_k)
             if self.load_cpu_split(device, split_k, **kwargs):
                 ip.moe_cpu_split_assigned = getattr(ip, "moe_cpu_split_assigned", 0) + 1
+
+    def _waterfill_split_for_layer(self, base_split_k: int) -> int:
+        if os.environ.get("EXL3_MOE_WATERFILL", "1") == "0":
+            return base_split_k
+        if base_split_k <= 0 or base_split_k >= self.num_experts or self.num_experts <= 1:
+            return base_split_k
+        stats_path = self._split_placement_source()[0]
+        if stats_path is None:
+            return base_split_k
+        group_pat = re.sub(r"\.\d+\.", ".*.", self.key)
+        ip = self.config.infer_params
+        cache = getattr(ip, "_moe_waterfill_cache", None)
+        if cache is None:
+            cache = {}
+            ip._moe_waterfill_cache = cache
+        ckey = (stats_path, base_split_k, self.num_experts, group_pat)
+        split_map = cache.get(ckey)
+        if split_map is None:
+            import json
+            try:
+                all_stats = json.load(open(stats_path))
+            except OSError:
+                cache[ckey] = {}
+                return base_split_k
+            if self.key not in all_stats:
+                cache[ckey] = {}
+                return base_split_k
+            group_stats = {
+                k: v for k, v in all_stats.items()
+                if re.sub(r"\.\d+\.", ".*.", k) == group_pat
+            }
+            min_frac = float(os.environ.get("EXL3_MOE_WATERFILL_MIN_FRAC", 0.5))
+            max_frac = float(os.environ.get("EXL3_MOE_WATERFILL_MAX_FRAC", 1.5))
+            split_map, info = compute_waterfill_splits(
+                group_stats, base_split_k, self.num_experts, min_frac, max_frac)
+            cache[ckey] = split_map
+            if info:
+                unif_miss = 1.0 - info["unif_hit"]
+                wf_miss = 1.0 - info["wf_hit"]
+                red = (1.0 - wf_miss / unif_miss) * 100.0 if unif_miss > 1e-9 else 0.0
+                print(
+                    f" -- MoE water-filling ({group_pat}): {info['layers']} layers, "
+                    f"GPU slots [{info['g_min']}..{info['g_max']}] (sum={info['total_g']}), "
+                    f"est. GPU hit {info['unif_hit']*100:.2f}% -> {info['wf_hit']*100:.2f}% "
+                    f"(-{red:.1f}% CPU picks)"
+                )
+        return split_map.get(self.key, base_split_k)
 
     def cpu_post_load(self):
         """After the module's tensors load on a CUDA device: apply the split placement
@@ -238,6 +666,12 @@ class BlockSparseMLP_CPU:
             reg.append(self)
 
     def cpu_unload(self):
+        ip = getattr(self.config, "infer_params", None)
+        st = getattr(ip, "_moe_async_swap", None) if ip is not None else None
+        if st is not None:
+            for ev in st.get("events", {}).values():
+                ev.synchronize()
+            ip._moe_async_swap = None
         if self.cpu_split_first is not None:
             host = getattr(self, "cpu_host", None)
             if host is not None:
@@ -272,7 +706,7 @@ class BlockSparseMLP_CPU:
         Expert ids ship in the worker's local range with -1 sentinels for GPU-resident
         picks."""
         if self._split_map is not None:
-            self._split_swap_tick()
+            self._split_swap_tick(params)
         if bsz < self.cpu_host.stream_min_rows:
             # Fused fast path: one kernel does the map translate + staging writes straight
             # into the pinned slot, skipping the whole activation payload (and, downstream,
@@ -640,7 +1074,7 @@ class BlockSparseMLP_CPU:
         return True
 
 
-    def _split_swap_tick(self):
+    def _split_swap_tick(self, params = None):
         """Dynamic placement sweep trigger: the first registered module counts decode
         steps; every EXL3_MOE_CPU_SWAP_INTERVAL steps, quiesce (one full synchronize,
         every issued worker job's collect is already enqueued, so after the sync the ring is
@@ -658,8 +1092,11 @@ class BlockSparseMLP_CPU:
         # weights compute slightly differently on the two devices), so sweeping mid-stream
         # visibly derails a generation in progress. Mark the sweep pending and let the
         # generator run it from its queue-drained hook; fall back to sweeping inline only
-        # when badly overdue (raw model.forward drivers with no generator, e.g. perf.py)
+        # when badly overdue (raw model.forward drivers with no generator, e.g. perf.py).
+        # Never sweep inline while grouped-prefill greenlets are active mid-layer.
         ip.moe_cpu_swap_pending = True
+        if params is not None and params.get("pf_group") is not None:
+            return
         if self._swap_tick_count < 4 * interval:
             return
         run_pending_swap_sweeps(ip)

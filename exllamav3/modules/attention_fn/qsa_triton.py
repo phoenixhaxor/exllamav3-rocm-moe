@@ -351,6 +351,7 @@ import os as _os
 _QSA_BN = int(_os.environ.get("EXL3_QSA_BN", 32))
 _QSA_NW = int(_os.environ.get("EXL3_QSA_NW", 4))
 _QSA_NS = int(_os.environ.get("EXL3_QSA_NS", 1))   # 1: 701 -> 483 ms per 8192-token chunk (16K context) on gfx1100
+_QSA_RDNA3_MIN_R = int(_os.environ.get("EXL3_RDNA3_QSA_MIN_R", 2))
 
 _sm_counts = {}
 
@@ -408,7 +409,7 @@ def qsa_sparse_attend_rows(
     # Native RDNA3 HIP fast path for decode / MTP / Lookup / batch (R <= 64), both PAGED=0
     # (EXL3_KV_STREAM=1 staged flat K/V) and PAGED=1, avoiding 10/16 WMMA padding waste & Triton overhead
     if (
-        torch.version.hip and R <= 64 and h_blocks == 1 and hd in (128, 256) and
+        torch.version.hip and _QSA_RDNA3_MIN_R <= R <= 64 and h_blocks == 1 and hd in (128, 256) and
         k_bits == v_bits and k_bits in (0, 8) and group <= 8
     ):
         mult = int(_os.environ.get("EXL3_RDNA3_QSA_SPLIT_MULT", 8))

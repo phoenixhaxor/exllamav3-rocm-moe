@@ -37,6 +37,7 @@ void exl3_rdna3_act_epi_set(int enable);
 #include "quant/exl3_moe.cuh"
 #include "quant/exl3_moe_coop.cuh"
 #include "quant/exl3_rdna3_moe.cuh"
+#include "quant/exl3_rdna3_fused_wmma.cuh"
 
 #include "generator/strings.h"
 #include "generator/sampling_basic.cuh"
@@ -168,13 +169,28 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("pack_trellis_frac", &pack_trellis_frac, "pack_trellis_frac");
     m.def("unpack_trellis_frac", &unpack_trellis_frac, "unpack_trellis_frac");
     m.def("pack_signs", &pack_signs, "pack_signs");
-    m.def("reconstruct", &reconstruct, "reconstruct");
-    m.def("reconstruct_had_slice", &reconstruct_had_slice, "reconstruct_had_slice");
-    m.def("reconstruct_had_batch", &reconstruct_had_batch, "reconstruct_had_batch");
-    m.def("reconstruct_batch", &reconstruct_batch, "reconstruct_batch");
-    m.def("reconstruct_slice", &reconstruct_slice, "reconstruct_slice");
+    m.def("reconstruct", &reconstruct, "reconstruct",
+          py::arg("unpacked"), py::arg("packed"), py::arg("K"), py::arg("mcg"), py::arg("mul1"),
+          py::arg("swizzled") = false);
+    m.def("reconstruct_had_slice", &reconstruct_had_slice, "reconstruct_had_slice",
+          py::arg("unpacked"), py::arg("packed"), py::arg("suh"), py::arg("svh"),
+          py::arg("K"), py::arg("mcg"), py::arg("mul1"), py::arg("n_offset"),
+          py::arg("swizzled") = false);
+    m.def("reconstruct_had_batch", &reconstruct_had_batch, "reconstruct_had_batch",
+          py::arg("unpacked"), py::arg("packed_ptrs"), py::arg("suh_ptrs"), py::arg("svh_ptrs"),
+          py::arg("K"), py::arg("mcg"), py::arg("mul1"), py::arg("swizzled") = false);
+    m.def("reconstruct_batch", &reconstruct_batch, "reconstruct_batch",
+          py::arg("unpacked"), py::arg("packed_ptrs"), py::arg("K"), py::arg("mcg"), py::arg("mul1"),
+          py::arg("swizzled") = false);
+    m.def("reconstruct_slice", &reconstruct_slice, "reconstruct_slice",
+          py::arg("unpacked"), py::arg("packed"), py::arg("K"), py::arg("mcg"), py::arg("mul1"),
+          py::arg("n_offset"), py::arg("swizzled") = false);
     m.def("had_r_128", &had_r_128, "had_r_128");
     m.def("had_r_128_batch", &had_r_128_batch, "had_r_128_batch");
+    m.def("had_r_128_batch_ptrs", &had_r_128_batch_ptrs, "had_r_128_batch_ptrs");
+    m.def("exl3_rdna3_fused_bmm", &exl3_rdna3_fused_bmm, "exl3_rdna3_fused_bmm",
+          py::arg("A"), py::arg("packed_ptrs"), py::arg("C"),
+          py::arg("K"), py::arg("mcg"), py::arg("mul1"), py::arg("swizzled") = false);
     m.def("exl3_gemm", &exl3_gemm, "exl3_gemm");
     m.def("exl3_gemm_silu", [] (const at::Tensor& g, const at::Tensor& u, const at::Tensor& B, at::Tensor& C,
                                 const at::Tensor& suh, const at::Tensor& svh, bool mcg, bool mul1)

@@ -117,6 +117,40 @@ void had_ff_r_128_batch_kernel
     had_ff_r_128_inner<pre_scale, post_scale>(input_ptr + off, output_ptr + off, scale, r_scale);
 }
 
+// Pointer-table variant: scale vector pointer per expert comes directly from ptrs[row / rows_per_expert]
+// (avoids allocating stacked [E, cols] tables)
+template <bool pre_scale, bool post_scale>
+__global__ __launch_bounds__(32)
+void had_hf_r_128_batch_ptrs_kernel
+(
+    const half* __restrict__ input_ptr,
+    half* __restrict__ output_ptr,
+    const int64_t* __restrict__ ptrs,
+    const int rows_per_expert,
+    const float r_scale
+)
+{
+    const size_t off = (size_t) gridDim.y * 128 * blockIdx.x + blockIdx.y * 128;
+    const half* scale = reinterpret_cast<const half*>(ptrs[blockIdx.x / rows_per_expert]);
+    had_hf_r_128_inner<pre_scale, post_scale>(input_ptr + off, output_ptr + off, scale, r_scale);
+}
+
+template <bool pre_scale, bool post_scale>
+__global__ __launch_bounds__(32)
+void had_ff_r_128_batch_ptrs_kernel
+(
+    const float* __restrict__ input_ptr,
+    float* __restrict__ output_ptr,
+    const int64_t* __restrict__ ptrs,
+    const int rows_per_expert,
+    const float r_scale
+)
+{
+    const size_t off = (size_t) gridDim.y * 128 * blockIdx.x + blockIdx.y * 128;
+    const half* scale = reinterpret_cast<const half*>(ptrs[blockIdx.x / rows_per_expert]);
+    had_ff_r_128_inner<pre_scale, post_scale>(input_ptr + off, output_ptr + off, scale, r_scale);
+}
+
 /*
 Compute y = (x.view(-1, 128) @ had_128).view(x.shape)
 Works inplace if y == x
@@ -391,6 +425,72 @@ void had_r_128_batch
             had_ff_r_128_batch_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
             ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const half*) table.data_ptr(),
              (const int64_t*) ids.data_ptr(), rows_per_expert, r_scale);
+    }
+    else TORCH_CHECK(false, "unsupported datatype");
+    cuda_check(cudaPeekAtLastError());
+}
+
+
+/*
+Pointer-table variant of had_r_128_batch: scale of row r is ((const half*) ptrs[r / rows_per_expert]).
+Avoids stacked [E, cols] tables while preserving exact per-expert pre/post Hadamard arithmetic. Works in place.
+*/
+void had_r_128_batch_ptrs
+(
+    const at::Tensor& input,
+    const at::Tensor& output,
+    const c10::optional<at::Tensor>& pre_ptrs,
+    const c10::optional<at::Tensor>& post_ptrs,
+    int rows_per_expert,
+    const float scale
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(input.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_SHAPES_FULL(input, output);
+    TORCH_CHECK_DIM(input, 2);
+    TORCH_CHECK_DIV(input, 1, 128);
+    TORCH_CHECK(rows_per_expert > 0, "rows_per_expert must be positive");
+    TORCH_CHECK(pre_ptrs.has_value() != post_ptrs.has_value(), "exactly one of pre_ptrs / post_ptrs");
+    int rows = input.size(0);
+    int cols = input.size(1);
+    TORCH_CHECK(rows % rows_per_expert == 0, "rows must be a multiple of rows_per_expert");
+    const at::Tensor& ptrs = pre_ptrs.has_value() ? pre_ptrs.value() : post_ptrs.value();
+    TORCH_CHECK_DTYPE(ptrs, kLong);
+    TORCH_CHECK(ptrs.is_contiguous(), "ptrs must be contiguous");
+    TORCH_CHECK(ptrs.numel() >= rows / rows_per_expert, "ptrs too short for the slab");
+    if (!rows) return;
+
+    int blocks = cols / 128;
+    float r_scale = scale * 0.088388347648f;
+    dim3 blockDim(32);
+    dim3 gridDim(rows, blocks);
+    bool pre = pre_ptrs.has_value();
+
+    if (input.dtype() == at::kHalf)
+    {
+        TORCH_CHECK_DTYPE(output, kHalf);
+        if (pre)
+            had_hf_r_128_batch_ptrs_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
+            ((const half*) input.data_ptr(), (half*) output.data_ptr(), (const int64_t*) ptrs.data_ptr(),
+             rows_per_expert, r_scale);
+        else
+            had_hf_r_128_batch_ptrs_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
+            ((const half*) input.data_ptr(), (half*) output.data_ptr(), (const int64_t*) ptrs.data_ptr(),
+             rows_per_expert, r_scale);
+    }
+    else if (input.dtype() == at::kFloat)
+    {
+        TORCH_CHECK_DTYPE(output, kFloat);
+        if (pre)
+            had_ff_r_128_batch_ptrs_kernel<true, false><<<gridDim, blockDim, 0, stream>>>
+            ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const int64_t*) ptrs.data_ptr(),
+             rows_per_expert, r_scale);
+        else
+            had_ff_r_128_batch_ptrs_kernel<false, true><<<gridDim, blockDim, 0, stream>>>
+            ((const float*) input.data_ptr(), (float*) output.data_ptr(), (const int64_t*) ptrs.data_ptr(),
+             rows_per_expert, r_scale);
     }
     else TORCH_CHECK(false, "unsupported datatype");
     cuda_check(cudaPeekAtLastError());

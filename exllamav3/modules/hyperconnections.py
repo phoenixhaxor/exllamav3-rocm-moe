@@ -166,8 +166,9 @@ class HyperConnection(Module):
             # Decode-class row counts take the static workspaces (allocation latency matters and
             # the graphed callers rely on them); prefill chunks allocate per call so the static
             # cache holds only small buffers
+            use_cache = R <= 32 and not params.get("pf_group")
             def ws(numel, dtype, tag):
-                if R <= 32:
+                if use_cache:
                     return g_tensor_cache.get_bucketed(dev, numel, dtype, tag)
                 return torch.empty((numel,), dtype = dtype, device = dev)
             partials = ws(R * chunks * M1, torch.float, "hc_mix_partials").view(R, chunks, M1)
@@ -519,7 +520,7 @@ class GatedResidual(Module):
     def mix(self, streams: torch.Tensor, params: dict):
         """(b, s, H, D) fp32 -> (inject gates (b, s, H) fp32, None, collapsed (b, s, D) half)."""
         b, s = streams.shape[:2]
-        post, mixed = self._mix(streams)
+        post, mixed = self._mix(streams, cached = not params.get("pf_group"))
         return post.view(b, s, self.hc_mult), None, mixed.view(b, s, self.hidden_size)
 
     def apply_(

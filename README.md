@@ -53,6 +53,45 @@ and costs no expert slots.
 
 A Q4 cache for the MTP layer saves almost nothing (one attention layer) and did not help acceptance.
 
+### Phase 2 Optimizations: Fused EXL3-WMMA Prefill, THP Hugepages, Water-Filling, Grouped Prefill & Async Swap (2026-12-01)
+
+Building on the RDNA3 + AVX-512 foundation below, Optimizations **#1–#6** eliminate weight reconstruction global-memory traffic, maximize 2 MB hugepage backing, rebalance GPU/CPU expert residency, fix concurrent grouped prefill isolation, and move midstream dynamic expert swaps off the decode critical path:
+
+- **#1 Full 2 MB THP Hugepages for CPU MoE Arena (`moe_cpu_host.py`, `rocm_env_and_thermal.sh --enable-thp`):** Replaced eager `os.posix_fallocate` (which faulted 4 KB pages before `MADV_HUGEPAGE`) with `os.ftruncate` plus parent `m.madvise(mmap.MADV_HUGEPAGE)` before `hipHostRegister` (`shmem_enabled=within_size`, `defrag=defer+madvise`). Live `ShmemHugePages` jumped from `~159 MB` to **`28.5–30.0 GiB`** (85–93% of `32.1 GiB` `Shmem`).
+- **#2A Rank-Aware Swap Histogram (`exllamav3_ext/routing.cu`):** Updated `moe_split_issue_kernel` so when `EXL3_MOE_TAIL_SKIP > 0`, only active non-skippable ranks (`r < tail_rank - 1`) increment `hist[raw_e]` for both GPU and CPU picks, preventing skipped tail experts from polluting dynamic placement histograms.
+- **#2B Adaptive QSA Dispatch (`EXL3_RDNA3_QSA_MIN_R=2`, `qsa_triton.py`, `bc_attn.py`):** Keeps the Triton fast path for single-row `R=1` decode (`48.5–51.4 us`) while routing `R=2..64` to native RDNA3 Wave32 QSA (`54.2–297.8 us`).
+- **#3 Non-Uniform Per-Layer Water-Filling Expert Budget (`EXL3_MOE_WATERFILL=1`, `block_sparse_mlp_cpu.py`):** Added `compute_waterfill_splits` / `_waterfill_split_for_layer` to allocate the exact GPU slot budget non-uniformly across homogeneous MoE layer groups from routing stats (`[107..197]` / `[117..204]` slots across 48 layers, exact `sum=7200` budget conservation, est. GPU hit `81.89% -> 82.24%`, `-1.9%` CPU picks).
+- **#4 Direct Swizzled GPU Reconstruct (`EXL3_MOE_DIRECT_SWIZZLE=1`, `quant/reconstruct.cu/.cuh`, `moe_batch_recon.py`, `moe_cpu_host.py`):** Added backward-compatible `bool swizzled = false` directly into all reconstruct kernels (`0.0` bitwise diff across `K=3,4,5,6,2.5,3.5`), skipping `moe_unswizzle_trellis` and `native_slots` allocation (`64 MB` VRAM saved on ROCm).
+- **#5 Native RDNA3 Fused EXL3-WMMA Batched Linear (`EXL3_RDNA3_FUSED_BMM=1`, `quant/exl3_rdna3_fused_wmma.cu/.cuh`, `quant/hadamard.cu/.cuh`, `moe_batch_recon.py`):** Added `exl3_rdna3_fused_bmm` (Wave32 WMMA, `<= 18.4 KB` ping-pong double-buffered LDS, direct zero-shuffle `dq_dispatch` into LDS, runtime `swizzled`, `fp16` & `fp32` out, `mul1` `K=1.5..8` & `mcg` `K=2..6`) paired with zero-VRAM-overhead `had_r_128_batch_ptrs`. Skips `Wu` & `scratch1` weight slabs (`~288 MB` peak VRAM saved at 512K ctx) with **`0.000e+00`** max relative diff vs `reconstruct_batch + hgemm_batched` and **1.44x–6.97x** A/B speedup (`M=16..256`).
+- **#6A CPU MoE AVX-512 `MAX_M=8` (`cpu/moe_mul1.cpp`):** Doubled per-chunk batching from `MAX_M=4` to `8` using register-safe `max_band=2` (`<= 16` ZMM accumulators, `2 | 8` swizzle-aligned) across `vbmi_tiles`, `vnni_tiles`, `bw_tiles` and safe 4-row chunking in `avx2_tiles` (`8T vs 1T max_diff=0.000e+00`, `8-row = 295.6–298.4 us` vs `4-row = 437.4–511.5 us`).
+- **#6B Safe Grouped Concurrent Prefill (`EXL3_PREFILL_GROUP=1`, `EXL3_PREFILL_GROUP_MAX_TOKENS=4096`, `block_sparse_mlp_routing.py`, `hyperconnections.py`, `block_sparse_mlp_cpu.py`, `prefill_group.py`, `generator.py`):** Disabled shared `g_tensor_cache` reuse across greenlet yields in `_routing_buffers`, `HyperConnection.mix` (`R <= 32`), and `GatedResidual.mix`, blocked inline swap ticks during `pf_group`, cleared cloned entry inputs eagerly, and capped grouped token sum to preserve 512K VRAM headroom.
+- **#6C Async Zero-Stall Background Expert Swap (`EXL3_MOE_ASYNC_SWAP=1`, `EXL3_MOE_ASYNC_SWAP_BATCH=12`, `moe_cpu_host.py`, `block_sparse_mlp_cpu.py`, `generator.py`):** Stages H2D unswizzle + D2H swizzle bounce buffers asynchronously on a dedicated CUDA stream in 12-expert micro-batches while decode runs normally on the default stream, committing at step boundaries via HBM3 D2D + DDR5 memcpy + a single batched `install_expert_aux_multi` worker IPC across all layers (`0.0` bitwise diff, `0.46 ms` 4-layer unit commit, max inter-chunk client gap `77.8 ms` across `294` live midstream swaps).
+
+**Full 12/12 Verification Suite (`rocm_tests/verify_and_bench_upgrade.py` & `tests/test_routing_gemm_det.py` on RX 7900 XTX + Ryzen 9 7950X3D):**
+
+| New Verification Check | Accuracy / Parity | Measured Speedup / Latency |
+|---|---|---|
+| `[7/12]` Direct Swizzled Reconstruct (`K=3,4,5,6,2.5,3.5`) | `0.0` bitwise diff vs `moe_unswizzle_trellis` | `106.2 us` (`had_batch`), skips unswizzle (`9.3 us`) + `64 MB` |
+| `[8/12]` Rank-Aware Swap Histogram (`tail_rank=7` vs `0`) | Exact active-rank counts & renorm | Zero ABI overhead |
+| `[9/12]` Water-Filling Allocation (`compute_waterfill_splits`) | Exact budget conservation (`sum=900`) | `80.79% -> 96.27%` est. hit on test mix |
+| `[10/12]` Fused EXL3-WMMA (`Up/Gate 2560->1024 fp16`, `B=16`) | `max rel_err = 0.000e+00` (`e2e = 9.12e-4`) | `M=16..256`: `94–481 us` vs `548–703 us` (**1.46x–5.90x**) |
+| `[10/12]` Fused EXL3-WMMA (`Down 1024->2560 fp32`, `B=16`) | `max rel_err = 0.000e+00`, exact `had_ptrs` `0.0` | `M=16..256`: `71–512 us` vs `495–736 us` (**1.44x–6.97x**) |
+| `[6/12]` CPU MoE AVX-512 Worker (`MAX_M=8`) | `8T vs 1T max_diff = 0.000e+00` (`m<=4` & `m=8`) | `8-row = 295.6–298.4 us` vs `4-row = 437.4–511.5 us` |
+| `[11/12]` `PrefillGroup` Isolation (`bsz=(32,48,64)`, 2 layers) | `0.0` exact diff vs sequential, zero aliasing | 2 batched submits instead of 6 |
+| `[12/12]` Async Zero-Stall Swap (4 layers) | `0.0` bitwise diff (GPU, arena, aux, map) | `PhaseA = 8.53 ms`, `PhaseB(sync) = 0.46 ms`, `1` IPC |
+
+**Isolated Live TabbyAPI `:8098` Results (`Qwen3.8-Flash-Next` 3.05 bpw YaRN x2, 512K ctx, Profile 2, `305 W` power cap, `ShmemHugePages: 28.5–30.0 GiB`):**
+
+| Benchmark Scenario | Phase 0 (#1–#4 Baseline) | Phase 1–2 (#1–#6 Full Stack) | Notes / Thermals |
+|---|---|---|---|
+| **1-slot short (`~788` tok) prefill** | `395 T/s` (`2.00 s`) | **`463.5 T/s`** (`1.70 s`) | **+17.3%** faster prefill |
+| **1-slot medium (`~2.5K` / `4K` tok) prefill** | `709 T/s` (`3.55 s`) | **`749.3 T/s`** (`3.37 s`) / **`929.4 T/s`** (`4,052` tok) | **+5.7%** at 2.5K; **929 T/s** at 4K |
+| **5-slot concurrent burst (`2,991` tok)** | `100.8 T/s` agg (serial prefill) | `prefill group: 4 jobs (3.36 s)` + **`112.0 T/s`** sum_slot_tps | Concurrent grouped prefill enabled, zero hangs |
+| **Sustained decode + 294 live midstream swaps** | Synchronous `200–500 ms` sweep pauses | **`50.51 T/s` (`444` tok)**, gap `p50=38.9ms`, `p95=61.4ms`, **`max=77.8ms`** | `3 × 98` swaps (`commit ~157 ms / 0.56 s wall` spread cleanly) |
+| **128K Cold Prefill + 3 Needles** | `1,334 T/s` (`96.6 s`, `128,884` tok), `3/3` | **`1,474–1,536.3 T/s`** (`82.58–86.04 s`, `126,864–126,867` tok), **`3/3`**, **`69.09 T/s`** decode | **+15.2% (-14 s)** faster prefill, 100% needle accuracy |
+| **128K 2-Slot Grouped (`126,720` cached)** | — | `prefill group: 2 jobs`, **TTFT `4.45 s` simultaneous**, **`2/2` needles**, **`87.9 T/s`** | Zero hangs at 128K + grouped greenlets |
+| **VRAM Used / Free (512K ctx, post-128K)** | `25.45 / 25.75 GB` (`~303 MB` free) | **`25.16–25.20 / 25.75 GB`** (**`~555–591 MB` free**) | **~252–288 MB** VRAM saved; `edge 69–70°C`, `junction 84–86°C`, `mem 88–91°C` |
+
 ### RDNA3 & AVX-512 Overhaul, Verification & 5-Slot Tuning (2026-11-30)
 
 This tree includes a comprehensive ROCm/RDNA3 + Ryzen AVX-512 overhaul targeting both numerical precision and throughput without precision-degrading shortcuts (all environment knobs are documented in `doc/env_vars.md`):

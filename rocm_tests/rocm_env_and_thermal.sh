@@ -15,8 +15,16 @@ export EXL3_MOE_TAIL_RENORM=1         # if EXL3_MOE_TAIL_SKIP > 0 is ever set, p
 export EXL3_MOE_FUSED_DET=1           # bitwise-deterministic slot+gather MoE reduction
 export EXL3_ROUTING_DET=1             # deterministic int8 Ozaki router GEMM on ROCm (<=32.25 KB LDS)
 export EXL3_RDNA3_WMMA=1              # native RDNA3 Wave32 WMMA FP32-accum GEMM (avoids rocBLAS 16 TFLOPS cliff)
+export EXL3_RDNA3_FUSED_BMM=1         # native RDNA3 fused EXL3-WMMA MoE batched linear (skips Wu/scratch1 slabs)
 export EXL3_RDNA3_QSA=1               # native RDNA3 Wave32 QSA sparse attention split+combine
+export EXL3_RDNA3_QSA_MIN_R=2         # use Triton fast path for single-row R=1 decode, native RDNA3 for R>=2
 export EXL3_MOE_RECON_MIN_ROWS=2      # batch GPU experts >=3 rows at prefill (avoids 50k serial launches/chunk)
+export EXL3_MOE_WATERFILL=1           # non-uniform per-layer GPU expert slot budget from stats JSON
+export EXL3_MOE_DIRECT_SWIZZLE=1      # direct swizzled GPU reconstruct (skip moe_unswizzle_trellis + native_slots)
+export EXL3_PREFILL_GROUP=1           # safe grouped concurrent prefill (greenlet isolation, zero permanent VRAM)
+export EXL3_PREFILL_GROUP_MAX_TOKENS=4096 # cap grouped prefill token sum to protect 512K VRAM headroom
+export EXL3_MOE_ASYNC_SWAP=1          # zero-stall background expert swap stream + batched multi-layer IPC
+export EXL3_MOE_ASYNC_SWAP_BATCH=12   # experts staged per micro-batch (~34 MB transient VRAM)
 export EXL3_NGRAM_CACHE_MB=512        # 512 MB 64-shard C++ RAM row cache (~4.2M hot 102B n-gram rows)
 export EXL3_NGRAM_THREADS=8           # saturate NVMe QD without preempting pinned CPU MoE worker cores
 export EXL3_MOE_IDLE_SLEEP_US=1000    # 1 ms deep-idle worker sleep (>55 ms idle) so CPU CCDs enter C6
@@ -52,6 +60,14 @@ if [[ "${BASH_SOURCE[0]}" == "${0}" ]]; then
             echo "Applying GPU power cap: ${WATTS} W (prevents 110C junction hotspot thermal shutdown on sustained decode/prefill)..."
             sudo rocm-smi -d 0 --setpoweroverdrive "${WATTS}"
             print_thermal_status
+            ;;
+        --enable-thp)
+            echo "Enabling 2MB THP for shmem memfd CPU MoE arena (shmem_enabled=within_size, defrag=defer+madvise)..."
+            echo within_size | sudo tee /sys/kernel/mm/transparent_hugepage/shmem_enabled >/dev/null
+            echo defer+madvise | sudo tee /sys/kernel/mm/transparent_hugepage/defrag >/dev/null
+            cat /sys/kernel/mm/transparent_hugepage/shmem_enabled
+            cat /sys/kernel/mm/transparent_hugepage/defrag
+            grep -E 'ShmemHugePages|Huge' /proc/meminfo
             ;;
         *)
             print_thermal_status

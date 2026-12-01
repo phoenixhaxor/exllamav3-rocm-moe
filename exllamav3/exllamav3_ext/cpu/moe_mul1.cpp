@@ -67,7 +67,7 @@ namespace {
 
 constexpr uint32_t MUL1_MULT = 0x83DCD12Du;
 constexpr float HAD_SCALE = 0.088388347648f;
-constexpr int MAX_M = 4;
+constexpr int MAX_M = 8;
 
 #if defined(__GNUC__) && defined(__linux__)
 #define M1_TARGET_AVX2 __attribute__((target("avx2,fma,f16c")))
@@ -666,43 +666,58 @@ void vnni_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int 
     // microoptimization work that wants less runtime branching in this path)
     constexpr int band_cap = 8;
 
-    // Swizzled layout requires bands that are divisors of 8 (whole or partial groups); the
-    // VBMI tier widens these (see vbmi_tiles) but the dword scheme's extra live temporaries
-    // don't leave the register headroom for that here
-    const int max_band = mat.swz ? (rows == 1 ? 8 : rows <= 3 ? 4 : 2)
-                                 : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8));
-    int n0 = tn0;
-    while (n0 < tn1)
+    if constexpr (rows <= 4)
     {
-        const int band = std::min(tn1 - n0, max_band);
-        switch (band)
+        // Swizzled layout requires bands that are divisors of 8 (whole or partial groups); the
+        // VBMI tier widens these (see vbmi_tiles) but the dword scheme's extra live temporaries
+        // don't leave the register headroom for that here
+        const int max_band = mat.swz ? (rows == 1 ? 8 : rows <= 3 ? 4 : 2)
+                                     : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8));
+        int n0 = tn0;
+        while (n0 < tn1)
         {
-            case 1: vnni_band<bits, rows, 1>(mat, in, tout, n0); break;
-            case 2: vnni_band<bits, rows, 2>(mat, in, tout, n0); break;
-            case 3: vnni_band<bits, rows, 3>(mat, in, tout, n0); break;
-            case 4: vnni_band<bits, rows, 4>(mat, in, tout, n0); break;
-            case 5: vnni_band<bits, rows, 5>(mat, in, tout, n0); break;
-            case 6: vnni_band<bits, rows, 6>(mat, in, tout, n0); break;
-            case 7: vnni_band<bits, rows, 7>(mat, in, tout, n0); break;
-            case 8: vnni_band<bits, rows, 8>(mat, in, tout, n0); break;
-            default:
-                if constexpr (rows == 1)
-                {
-                    switch (band)
+            const int band = std::min(tn1 - n0, max_band);
+            switch (band)
+            {
+                case 1: vnni_band<bits, rows, 1>(mat, in, tout, n0); break;
+                case 2: vnni_band<bits, rows, 2>(mat, in, tout, n0); break;
+                case 3: vnni_band<bits, rows, 3>(mat, in, tout, n0); break;
+                case 4: vnni_band<bits, rows, 4>(mat, in, tout, n0); break;
+                case 5: vnni_band<bits, rows, 5>(mat, in, tout, n0); break;
+                case 6: vnni_band<bits, rows, 6>(mat, in, tout, n0); break;
+                case 7: vnni_band<bits, rows, 7>(mat, in, tout, n0); break;
+                case 8: vnni_band<bits, rows, 8>(mat, in, tout, n0); break;
+                default:
+                    if constexpr (rows == 1)
                     {
-                        case 9: vnni_band<bits, 1, 9>(mat, in, tout, n0); break;
-                        case 10: vnni_band<bits, 1, 10>(mat, in, tout, n0); break;
-                        case 11: vnni_band<bits, 1, 11>(mat, in, tout, n0); break;
-                        case 12: vnni_band<bits, 1, 12>(mat, in, tout, n0); break;
-                        case 13: vnni_band<bits, 1, 13>(mat, in, tout, n0); break;
-                        case 14: vnni_band<bits, 1, 14>(mat, in, tout, n0); break;
-                        case 15: vnni_band<bits, 1, 15>(mat, in, tout, n0); break;
-                        default: vnni_band<bits, 1, 16>(mat, in, tout, n0); break;
+                        switch (band)
+                        {
+                            case 9: vnni_band<bits, 1, 9>(mat, in, tout, n0); break;
+                            case 10: vnni_band<bits, 1, 10>(mat, in, tout, n0); break;
+                            case 11: vnni_band<bits, 1, 11>(mat, in, tout, n0); break;
+                            case 12: vnni_band<bits, 1, 12>(mat, in, tout, n0); break;
+                            case 13: vnni_band<bits, 1, 13>(mat, in, tout, n0); break;
+                            case 14: vnni_band<bits, 1, 14>(mat, in, tout, n0); break;
+                            case 15: vnni_band<bits, 1, 15>(mat, in, tout, n0); break;
+                            default: vnni_band<bits, 1, 16>(mat, in, tout, n0); break;
+                        }
                     }
-                }
-                break;
+                    break;
+            }
+            n0 += band;
         }
-        n0 += band;
+    }
+    else
+    {
+        const int max_band = mat.swz ? 2 : (rows <= 6 ? 2 : 1);
+        int n0 = tn0;
+        while (n0 < tn1)
+        {
+            const int band = std::min(tn1 - n0, max_band);
+            if (band == 1) vnni_band<bits, rows, 1>(mat, in, tout, n0);
+            else           vnni_band<bits, rows, 2>(mat, in, tout, n0);
+            n0 += band;
+        }
     }
 }
 
@@ -847,24 +862,39 @@ void bw_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int tn
 {
     // Same band widths as vnni_tiles (one more live temporary per band step, same budget)
     constexpr int band_cap = 8;
-    const int max_band = mat.swz ? (rows == 1 ? 8 : rows <= 3 ? 4 : 2)
-                                 : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8));
-    int n0 = tn0;
-    while (n0 < tn1)
+    if constexpr (rows <= 4)
     {
-        const int band = std::min(tn1 - n0, max_band);
-        switch (band)
+        const int max_band = mat.swz ? (rows == 1 ? 8 : rows <= 3 ? 4 : 2)
+                                     : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8));
+        int n0 = tn0;
+        while (n0 < tn1)
         {
-            case 1: bw_band<bits, rows, 1>(mat, in, tout, n0); break;
-            case 2: bw_band<bits, rows, 2>(mat, in, tout, n0); break;
-            case 3: bw_band<bits, rows, 3>(mat, in, tout, n0); break;
-            case 4: bw_band<bits, rows, 4>(mat, in, tout, n0); break;
-            case 5: bw_band<bits, rows, 5>(mat, in, tout, n0); break;
-            case 6: bw_band<bits, rows, 6>(mat, in, tout, n0); break;
-            case 7: bw_band<bits, rows, 7>(mat, in, tout, n0); break;
-            default: bw_band<bits, rows, 8>(mat, in, tout, n0); break;
+            const int band = std::min(tn1 - n0, max_band);
+            switch (band)
+            {
+                case 1: bw_band<bits, rows, 1>(mat, in, tout, n0); break;
+                case 2: bw_band<bits, rows, 2>(mat, in, tout, n0); break;
+                case 3: bw_band<bits, rows, 3>(mat, in, tout, n0); break;
+                case 4: bw_band<bits, rows, 4>(mat, in, tout, n0); break;
+                case 5: bw_band<bits, rows, 5>(mat, in, tout, n0); break;
+                case 6: bw_band<bits, rows, 6>(mat, in, tout, n0); break;
+                case 7: bw_band<bits, rows, 7>(mat, in, tout, n0); break;
+                default: bw_band<bits, rows, 8>(mat, in, tout, n0); break;
+            }
+            n0 += band;
         }
-        n0 += band;
+    }
+    else
+    {
+        const int max_band = mat.swz ? 2 : (rows <= 6 ? 2 : 1);
+        int n0 = tn0;
+        while (n0 < tn1)
+        {
+            const int band = std::min(tn1 - n0, max_band);
+            if (band == 1) bw_band<bits, rows, 1>(mat, in, tout, n0);
+            else           bw_band<bits, rows, 2>(mat, in, tout, n0);
+            n0 += band;
+        }
     }
 }
 
@@ -1101,30 +1131,46 @@ void vbmi_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int 
 {
     constexpr int band_cap = 8;
 
-    // Swizzled layout: bands must be divisors of 8 (whole or partial groups). Unlike the
-    // dword scheme, byte-gather extraction needs few temporaries, so wider bands (up to 16
-    // zmm accumulators: rows2 x band8, rows3/4 x band4) fit the register budget and keep the
-    // swizzled stream at full duty. Narrow divisor bands (read-N-skip-N) measured BELOW
-    // native layout at m>1. K2 rows4 prefers band 2 (measured 216 vs 197 Gw/s at band 4).
-    const int max_band = mat.swz
-        ? (rows <= 2 ? 8 : (rows == 4 && bits == 2 ? 2 : 4))
-        : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8));
-    int n0 = tn0;
-    while (n0 < tn1)
+    if constexpr (rows <= 4)
     {
-        const int band = std::min(tn1 - n0, max_band);
-        switch (band)
+        // Swizzled layout: bands must be divisors of 8 (whole or partial groups). Unlike the
+        // dword scheme, byte-gather extraction needs few temporaries, so wider bands (up to 16
+        // zmm accumulators: rows2 x band8, rows3/4 x band4) fit the register budget and keep the
+        // swizzled stream at full duty. Narrow divisor bands (read-N-skip-N) measured BELOW
+        // native layout at m>1. K2 rows4 prefers band 2 (measured 216 vs 197 Gw/s at band 4).
+        const int max_band = mat.swz
+            ? (rows <= 2 ? 8 : (rows == 4 && bits == 2 ? 2 : 4))
+            : (rows == 1 ? band_cap : (12 / rows < 8 ? 12 / rows : 8));
+        int n0 = tn0;
+        while (n0 < tn1)
         {
-            case 1: vbmi_band<bits, rows, 1>(mat, in, tout, n0); break;
-            case 2: vbmi_band<bits, rows, 2>(mat, in, tout, n0); break;
-            case 3: vbmi_band<bits, rows, 3>(mat, in, tout, n0); break;
-            case 4: vbmi_band<bits, rows, 4>(mat, in, tout, n0); break;
-            case 5: vbmi_band<bits, rows, 5>(mat, in, tout, n0); break;
-            case 6: vbmi_band<bits, rows, 6>(mat, in, tout, n0); break;
-            case 7: vbmi_band<bits, rows, 7>(mat, in, tout, n0); break;
-            default: vbmi_band<bits, rows, 8>(mat, in, tout, n0); break;
+            const int band = std::min(tn1 - n0, max_band);
+            switch (band)
+            {
+                case 1: vbmi_band<bits, rows, 1>(mat, in, tout, n0); break;
+                case 2: vbmi_band<bits, rows, 2>(mat, in, tout, n0); break;
+                case 3: vbmi_band<bits, rows, 3>(mat, in, tout, n0); break;
+                case 4: vbmi_band<bits, rows, 4>(mat, in, tout, n0); break;
+                case 5: vbmi_band<bits, rows, 5>(mat, in, tout, n0); break;
+                case 6: vbmi_band<bits, rows, 6>(mat, in, tout, n0); break;
+                case 7: vbmi_band<bits, rows, 7>(mat, in, tout, n0); break;
+                default: vbmi_band<bits, rows, 8>(mat, in, tout, n0); break;
+            }
+            n0 += band;
         }
-        n0 += band;
+    }
+    else
+    {
+        // rows = 5..8: band 2 keeps accumulators <= 16 ZMMs (0 spills) and preserves 2 | 8 swizzle alignment
+        const int max_band = mat.swz ? 2 : (rows <= 6 ? 2 : 1);
+        int n0 = tn0;
+        while (n0 < tn1)
+        {
+            const int band = std::min(tn1 - n0, max_band);
+            if (band == 1) vbmi_band<bits, rows, 1>(mat, in, tout, n0);
+            else           vbmi_band<bits, rows, 2>(mat, in, tout, n0);
+            n0 += band;
+        }
     }
 }
 
@@ -1224,7 +1270,7 @@ inline void avx2_row_codes(const __m256i (&preg)[bits], __m256i& codes_lo, __m25
 
 M1_TARGET_AVX2
 inline void avx2_accum_row(__m256i codes_lo, __m256i codes_hi, const int32_t* splat_dup, int k,
-    int m, __m256i (&acc)[MAX_M][2], const __m256i& mult, const __m256i& ones32, int row)
+    int m, __m256i (&acc)[4][2], const __m256i& mult, const __m256i& ones32, int row)
 {
     // Bytesum-first accumulate: maddubs(prod, 0x01010101) sums each product-byte pair into an
     // i16 lane ((b0+b1), (b2+b3), <= 510). x is OUTSIDE the pair so vpmaddubsw cannot saturate
@@ -1253,7 +1299,7 @@ inline void avx2_accum_row(__m256i codes_lo, __m256i codes_hi, const int32_t* sp
 template <int bits, int row = 0>
 M1_TARGET_AVX2
 inline void avx2_rows_accum(
-    const __m256i (&preg)[bits], const int32_t* splat_dup, int k, int m, __m256i (&acc)[MAX_M][2],
+    const __m256i (&preg)[bits], const int32_t* splat_dup, int k, int m, __m256i (&acc)[4][2],
     const __m256i& mult, const __m256i& ones32)
 {
     if constexpr (bits == 8)
@@ -1316,38 +1362,43 @@ void avx2_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int 
 
     for (int tile_n = tn0; tile_n < tn1; ++tile_n)
     {
-        __m256i acc[MAX_M][2];
-        for (int i = 0; i < m; ++i)
+        for (int i0 = 0; i0 < m; i0 += 4)
         {
-            acc[i][0] = _mm256_setzero_si256();
-            acc[i][1] = _mm256_setzero_si256();
-        }
+            const int m_sub = std::min(4, m - i0);
+            __m256i acc[4][2];
+            for (int i = 0; i < m_sub; ++i)
+            {
+                acc[i][0] = _mm256_setzero_si256();
+                acc[i][1] = _mm256_setzero_si256();
+            }
 
-        const uint16_t* packed = mat.trellis + static_cast<size_t>(tile_n) * packed_size;
-        const size_t row_stride = static_cast<size_t>(tiles_n) * packed_size;
-        for (int tile_k = 0; tile_k < tiles_k; ++tile_k, packed += row_stride)
-        {
-            const uint16_t* pf = packed + row_stride * pf_dist;
-            #pragma unroll
-            for (int l = 0; l < pf_lines; ++l)
-                _mm_prefetch(reinterpret_cast<const char*>(pf) + l * 64, _MM_HINT_T0);
+            const uint16_t* packed = mat.trellis + static_cast<size_t>(tile_n) * packed_size;
+            const size_t row_stride = static_cast<size_t>(tiles_n) * packed_size;
+            const int32_t* splat_base = splat_dup + static_cast<size_t>(i0) * mat.k;
+            for (int tile_k = 0; tile_k < tiles_k; ++tile_k, packed += row_stride)
+            {
+                const uint16_t* pf = packed + row_stride * pf_dist;
+                #pragma unroll
+                for (int l = 0; l < pf_lines; ++l)
+                    _mm_prefetch(reinterpret_cast<const char*>(pf) + l * 64, _MM_HINT_T0);
 
-            const int32_t* splat_k = splat_dup + tile_k * 16;
-            // One 256-bit (8xu32) register per bits: covers packed_size = 16*bits u16 = bits*8
-            // u32 words exactly, the whole k-tile's row of packed states
-            __m256i preg[bits];
-            for (int i = 0; i < bits; ++i)
-                preg[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed + i * 16));
-            avx2_rows_accum<bits>(preg, splat_k, mat.k, m, acc, mult, ones32);
-        }
+                const int32_t* splat_k = splat_base + tile_k * 16;
+                // One 256-bit (8xu32) register per bits: covers packed_size = 16*bits u16 = bits*8
+                // u32 words exactly, the whole k-tile's row of packed states
+                __m256i preg[bits];
+                for (int i = 0; i < bits; ++i)
+                    preg[i] = _mm256_loadu_si256(reinterpret_cast<const __m256i*>(packed + i * 16));
+                avx2_rows_accum<bits>(preg, splat_k, mat.k, m_sub, acc, mult, ones32);
+            }
 
-        for (int i = 0; i < m; ++i)
-        {
-            const float scale = mul1_k_inv() * in.q[i];
-            const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i]) * scale);
-            float* out = tout + static_cast<size_t>(i) * mat.n + tile_n * 16;
-            _mm256_storeu_ps(out, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][0]), _mm256_set1_ps(scale), corr));
-            _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][1]), _mm256_set1_ps(scale), corr));
+            for (int i = 0; i < m_sub; ++i)
+            {
+                const float scale = mul1_k_inv() * in.q[i0 + i];
+                const __m256 corr = _mm256_set1_ps(-510.0f * static_cast<float>(in.sum_x8[i0 + i]) * scale);
+                float* out = tout + static_cast<size_t>(i0 + i) * mat.n + tile_n * 16;
+                _mm256_storeu_ps(out, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][0]), _mm256_set1_ps(scale), corr));
+                _mm256_storeu_ps(out + 8, _mm256_fmadd_ps(_mm256_cvtepi32_ps(acc[i][1]), _mm256_set1_ps(scale), corr));
+            }
         }
     }
 }
@@ -1465,123 +1516,60 @@ const Isa g_isa = []{ return detect_isa(); }();
 void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m, int tn0, int tn1)
 {
     if (tn0 >= tn1) return;
+    #define DISPATCH_M(FN, B) \
+        case (B) * 8 + 0: FN<B, 1>(mat, in, tout, tn0, tn1); return; \
+        case (B) * 8 + 1: FN<B, 2>(mat, in, tout, tn0, tn1); return; \
+        case (B) * 8 + 2: FN<B, 3>(mat, in, tout, tn0, tn1); return; \
+        case (B) * 8 + 3: FN<B, 4>(mat, in, tout, tn0, tn1); return; \
+        case (B) * 8 + 4: FN<B, 5>(mat, in, tout, tn0, tn1); return; \
+        case (B) * 8 + 5: FN<B, 6>(mat, in, tout, tn0, tn1); return; \
+        case (B) * 8 + 6: FN<B, 7>(mat, in, tout, tn0, tn1); return; \
+        case (B) * 8 + 7: FN<B, 8>(mat, in, tout, tn0, tn1); return;
     switch (g_isa) {
         case Isa::Vbmi:
         {
-            switch (mat.bits * 4 + m - 1)
+            switch (mat.bits * 8 + m - 1)
             {
-                case 1 * 4 + 0: vbmi_tiles<1, 1>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 1: vbmi_tiles<1, 2>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 2: vbmi_tiles<1, 3>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 3: vbmi_tiles<1, 4>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 0: vbmi_tiles<2, 1>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 1: vbmi_tiles<2, 2>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 2: vbmi_tiles<2, 3>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 3: vbmi_tiles<2, 4>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 0: vbmi_tiles<3, 1>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 1: vbmi_tiles<3, 2>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 2: vbmi_tiles<3, 3>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 3: vbmi_tiles<3, 4>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 0: vbmi_tiles<4, 1>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 1: vbmi_tiles<4, 2>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 2: vbmi_tiles<4, 3>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 3: vbmi_tiles<4, 4>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 0: vbmi_tiles<5, 1>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 1: vbmi_tiles<5, 2>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 2: vbmi_tiles<5, 3>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 3: vbmi_tiles<5, 4>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 0: vbmi_tiles<6, 1>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 1: vbmi_tiles<6, 2>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 2: vbmi_tiles<6, 3>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 3: vbmi_tiles<6, 4>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 0: vbmi_tiles<7, 1>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 1: vbmi_tiles<7, 2>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 2: vbmi_tiles<7, 3>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 3: vbmi_tiles<7, 4>(mat, in, tout, tn0, tn1); return;
+                DISPATCH_M(vbmi_tiles, 1)
+                DISPATCH_M(vbmi_tiles, 2)
+                DISPATCH_M(vbmi_tiles, 3)
+                DISPATCH_M(vbmi_tiles, 4)
+                DISPATCH_M(vbmi_tiles, 5)
+                DISPATCH_M(vbmi_tiles, 6)
+                DISPATCH_M(vbmi_tiles, 7)
                 // K8: byte pairing impossible (shift % 8 == 0) and the byte windows straddle
                 // the register pairs -- measured slower than the dword scheme, so route there
-                case 8 * 4 + 0: vnni_tiles<8, 1>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 1: vnni_tiles<8, 2>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 2: vnni_tiles<8, 3>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 3: vnni_tiles<8, 4>(mat, in, tout, tn0, tn1); return;
+                DISPATCH_M(vnni_tiles, 8)
             }
             return;
         }
         case Isa::Vnni:
         {
-            switch (mat.bits * 4 + m - 1)
+            switch (mat.bits * 8 + m - 1)
             {
-                case 1 * 4 + 0: vnni_tiles<1, 1>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 1: vnni_tiles<1, 2>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 2: vnni_tiles<1, 3>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 3: vnni_tiles<1, 4>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 0: vnni_tiles<2, 1>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 1: vnni_tiles<2, 2>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 2: vnni_tiles<2, 3>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 3: vnni_tiles<2, 4>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 0: vnni_tiles<3, 1>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 1: vnni_tiles<3, 2>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 2: vnni_tiles<3, 3>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 3: vnni_tiles<3, 4>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 0: vnni_tiles<4, 1>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 1: vnni_tiles<4, 2>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 2: vnni_tiles<4, 3>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 3: vnni_tiles<4, 4>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 0: vnni_tiles<5, 1>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 1: vnni_tiles<5, 2>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 2: vnni_tiles<5, 3>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 3: vnni_tiles<5, 4>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 0: vnni_tiles<6, 1>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 1: vnni_tiles<6, 2>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 2: vnni_tiles<6, 3>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 3: vnni_tiles<6, 4>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 0: vnni_tiles<7, 1>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 1: vnni_tiles<7, 2>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 2: vnni_tiles<7, 3>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 3: vnni_tiles<7, 4>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 0: vnni_tiles<8, 1>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 1: vnni_tiles<8, 2>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 2: vnni_tiles<8, 3>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 3: vnni_tiles<8, 4>(mat, in, tout, tn0, tn1); return;
+                DISPATCH_M(vnni_tiles, 1)
+                DISPATCH_M(vnni_tiles, 2)
+                DISPATCH_M(vnni_tiles, 3)
+                DISPATCH_M(vnni_tiles, 4)
+                DISPATCH_M(vnni_tiles, 5)
+                DISPATCH_M(vnni_tiles, 6)
+                DISPATCH_M(vnni_tiles, 7)
+                DISPATCH_M(vnni_tiles, 8)
             }
             return;
         }
         case Isa::Bw:
         {
-            switch (mat.bits * 4 + m - 1)
+            switch (mat.bits * 8 + m - 1)
             {
-                case 1 * 4 + 0: bw_tiles<1, 1>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 1: bw_tiles<1, 2>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 2: bw_tiles<1, 3>(mat, in, tout, tn0, tn1); return;
-                case 1 * 4 + 3: bw_tiles<1, 4>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 0: bw_tiles<2, 1>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 1: bw_tiles<2, 2>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 2: bw_tiles<2, 3>(mat, in, tout, tn0, tn1); return;
-                case 2 * 4 + 3: bw_tiles<2, 4>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 0: bw_tiles<3, 1>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 1: bw_tiles<3, 2>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 2: bw_tiles<3, 3>(mat, in, tout, tn0, tn1); return;
-                case 3 * 4 + 3: bw_tiles<3, 4>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 0: bw_tiles<4, 1>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 1: bw_tiles<4, 2>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 2: bw_tiles<4, 3>(mat, in, tout, tn0, tn1); return;
-                case 4 * 4 + 3: bw_tiles<4, 4>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 0: bw_tiles<5, 1>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 1: bw_tiles<5, 2>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 2: bw_tiles<5, 3>(mat, in, tout, tn0, tn1); return;
-                case 5 * 4 + 3: bw_tiles<5, 4>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 0: bw_tiles<6, 1>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 1: bw_tiles<6, 2>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 2: bw_tiles<6, 3>(mat, in, tout, tn0, tn1); return;
-                case 6 * 4 + 3: bw_tiles<6, 4>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 0: bw_tiles<7, 1>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 1: bw_tiles<7, 2>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 2: bw_tiles<7, 3>(mat, in, tout, tn0, tn1); return;
-                case 7 * 4 + 3: bw_tiles<7, 4>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 0: bw_tiles<8, 1>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 1: bw_tiles<8, 2>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 2: bw_tiles<8, 3>(mat, in, tout, tn0, tn1); return;
-                case 8 * 4 + 3: bw_tiles<8, 4>(mat, in, tout, tn0, tn1); return;
+                DISPATCH_M(bw_tiles, 1)
+                DISPATCH_M(bw_tiles, 2)
+                DISPATCH_M(bw_tiles, 3)
+                DISPATCH_M(bw_tiles, 4)
+                DISPATCH_M(bw_tiles, 5)
+                DISPATCH_M(bw_tiles, 6)
+                DISPATCH_M(bw_tiles, 7)
+                DISPATCH_M(bw_tiles, 8)
             }
             return;
         }
@@ -1614,6 +1602,7 @@ void run_tiles(const MoeCpuMatrix& mat, const PreparedIn& in, float* tout, int m
             }
         }
     }
+    #undef DISPATCH_M
 }
 
 // -------------------------------------------------------------------------------------------
@@ -2142,8 +2131,8 @@ void forward_phase(void* vctx, int worker, int num_workers)
                         }
                         break;
                 }
-                static const int idx4[MAX_M] = {0, 1, 2, 3};
-                prepare_rows(L.downs[ch.expert], nullptr, a, I, idx4, ch.m, c.prep_d[j]);
+                static const int idx_seq[MAX_M] = {0, 1, 2, 3, 4, 5, 6, 7};
+                prepare_rows(L.downs[ch.expert], nullptr, a, I, idx_seq, ch.m, c.prep_d[j]);
             }
             break;
         }

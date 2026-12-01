@@ -16,7 +16,8 @@ void reconstruct_tile
     half* __restrict__ g_unpacked,
     const uint16_t* __restrict__ g_packed,
     int packed_blocks_n,
-    int packed_n_offset
+    int packed_n_offset,
+    bool swizzled = false
 )
 {
     constexpr int packed_size = 16 * K + (HALF ? 8 : 0);  // in uint16s
@@ -31,7 +32,10 @@ void reconstruct_tile
 
     // Load packed 16*128 tile
     __shared__ uint32_t s_packed[8][packed_size / 2];
-    g_packed += (k * packed_blocks_n + packed_n_offset + n) * packed_size;
+    const size_t tile_off = swizzled
+        ? ((size_t) (blockIdx.x * gridDim.y + k) * 8) * packed_size
+        : ((size_t) k * packed_blocks_n + packed_n_offset + n) * packed_size;
+    g_packed += tile_off;
     if (t < packed_size)
         ((int4*) s_packed)[t] = ((int4*) g_packed)[t];
     __syncthreads();
@@ -91,10 +95,11 @@ void reconstruct_kernel
     half* __restrict__ g_unpacked,
     const uint16_t* __restrict__ g_packed,
     int packed_blocks_n,
-    int packed_n_offset
+    int packed_n_offset,
+    bool swizzled
 )
 {
-    reconstruct_tile<K, cb, HALF>(g_unpacked, g_packed, packed_blocks_n, packed_n_offset);
+    reconstruct_tile<K, cb, HALF>(g_unpacked, g_packed, packed_blocks_n, packed_n_offset, swizzled);
 }
 
 // Batched variant: blockIdx.z selects the matrix from a pointer table, outputs are consecutive
@@ -106,11 +111,12 @@ void reconstruct_batch_kernel
     half* __restrict__ g_unpacked,
     const uint16_t* const* __restrict__ packed_ptrs,
     int packed_blocks_n,
-    size_t out_stride
+    size_t out_stride,
+    bool swizzled
 )
 {
     int b = blockIdx.z;
-    reconstruct_tile<K, cb, HALF>(g_unpacked + (size_t) b * out_stride, packed_ptrs[b], packed_blocks_n, 0);
+    reconstruct_tile<K, cb, HALF>(g_unpacked + (size_t) b * out_stride, packed_ptrs[b], packed_blocks_n, 0, swizzled);
 }
 
 // Index cb * 8 + K - 1 for integer K; 24 + K - 1 for the half-integer rates 1.5 / 2.5 / 3.5 (mul1 only)
@@ -145,7 +151,8 @@ void reconstruct_slice
     float K_,
     bool mcg,
     bool mul1,
-    int64_t n_offset
+    int64_t n_offset,
+    bool swizzled
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
@@ -172,6 +179,8 @@ void reconstruct_slice
     TORCH_CHECK(n_offset % 128 == 0, "n_offset must be divisible by 128");
     TORCH_CHECK(n_offset >= 0, "n_offset must be non-negative");
     TORCH_CHECK(n_offset + unpacked.size(1) <= packed.size(1) * 16, "reconstruct slice exceeds packed tensor bounds");
+    TORCH_CHECK(!swizzled || (n_offset == 0 && unpacked.size(1) == packed.size(1) * 16),
+                "swizzled reconstruct requires whole matrix");
 
     int cols = unpacked.size(1) / 16;
     int packed_n_offset = n_offset / 16;
@@ -191,7 +200,8 @@ void reconstruct_slice
         (half*) unpacked.data_ptr(),
         (const uint16_t*) packed.data_ptr(),
         packed_cols,
-        packed_n_offset
+        packed_n_offset,
+        swizzled
     );
     cuda_check(cudaPeekAtLastError());
 }
@@ -216,7 +226,8 @@ void reconstruct_had_tile
     const half* __restrict__ suh,
     const half* __restrict__ svh,
     int packed_blocks_n,
-    int packed_n_offset
+    int packed_n_offset,
+    bool swizzled = false
 )
 {
     constexpr int packed_size = 16 * K + (HALF ? 8 : 0);
@@ -229,6 +240,7 @@ void reconstruct_had_tile
     int nb = blockIdx.x;
     int n = nb * 8;
     int row_len = gridDim.x * 128;
+    const int tiles_k = gridDim.y * 8;
 
     #ifndef __HIP_PLATFORM_AMD__
     __shared__ uint32_t s_packed[8][8][packed_size / 2];
@@ -246,8 +258,11 @@ void reconstruct_had_tile
     {
         int j = u / (8 * j_int4);
         int r = u % (8 * j_int4);
-        const uint16_t* gp = g_packed +
-            ((size_t) ((kb * 8 + j) * packed_blocks_n + packed_n_offset + n)) * packed_size;
+        const int kt = kb * 8 + j;
+        const size_t tile_idx = swizzled
+            ? ((size_t) (nb * tiles_k + kt) * 8)
+            : ((size_t) kt * packed_blocks_n + packed_n_offset + n);
+        const uint16_t* gp = g_packed + tile_idx * packed_size;
         ((int4*) s_packed[j])[r] = ((const int4*) gp)[r];
     }
     __syncthreads();
@@ -261,9 +276,11 @@ void reconstruct_had_tile
         #ifdef __HIP_PLATFORM_AMD__
         // RDNA3: decode directly from L0/L1-cached global trellis tile instead of staging s_packed
         // in LDS, keeping workgroup LDS at exact 32 KB (4 workgroups = 32 waves/WGP = 100% occupancy)
-        const uint32_t* gp_tile = reinterpret_cast<const uint32_t*>(
-            g_packed + ((size_t) ((kb * 8 + j) * packed_blocks_n + packed_n_offset + n + wn)) * packed_size
-        );
+        const int kt = kb * 8 + j;
+        const size_t tile_idx = swizzled
+            ? ((size_t) (nb * tiles_k + kt) * 8 + wn)
+            : ((size_t) kt * packed_blocks_n + packed_n_offset + n + wn);
+        const uint32_t* gp_tile = reinterpret_cast<const uint32_t*>(g_packed + tile_idx * packed_size);
         dq_dispatch<K, cb, HALF>(gp_tile, lane_id * 8, frag[0], frag[1]);
         #else
         dq_dispatch<K, cb, HALF>(s_packed[j][wn], lane_id * 8, frag[0], frag[1]);
@@ -383,10 +400,11 @@ void reconstruct_had_kernel
     const half* __restrict__ suh,
     const half* __restrict__ svh,
     int packed_blocks_n,
-    int packed_n_offset
+    int packed_n_offset,
+    bool swizzled
 )
 {
-    reconstruct_had_tile<K, cb, HALF>(g_unpacked, g_packed, suh, svh, packed_blocks_n, packed_n_offset);
+    reconstruct_had_tile<K, cb, HALF>(g_unpacked, g_packed, suh, svh, packed_blocks_n, packed_n_offset, swizzled);
 }
 
 // Batched variant: blockIdx.z selects the matrix from per-matrix pointer tables, the outputs
@@ -400,7 +418,8 @@ void reconstruct_had_batch_kernel
     const half* const* __restrict__ suh_ptrs,
     const half* const* __restrict__ svh_ptrs,
     int packed_blocks_n,
-    size_t out_stride
+    size_t out_stride,
+    bool swizzled
 )
 {
     int b = blockIdx.z;
@@ -411,7 +430,8 @@ void reconstruct_had_batch_kernel
         suh_ptrs[b],
         svh_ptrs[b],
         packed_blocks_n,
-        0
+        0,
+        swizzled
     );
 }
 
@@ -450,7 +470,8 @@ void reconstruct_had_slice
     float K_,
     bool mcg,
     bool mul1,
-    int64_t n_offset
+    int64_t n_offset,
+    bool swizzled
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
@@ -477,6 +498,8 @@ void reconstruct_had_slice
     TORCH_CHECK(n_offset % 128 == 0, "n_offset must be divisible by 128");
     TORCH_CHECK(n_offset >= 0, "n_offset must be non-negative");
     TORCH_CHECK(n_offset + unpacked.size(1) <= packed.size(1) * 16, "reconstruct slice exceeds packed tensor bounds");
+    TORCH_CHECK(!swizzled || (n_offset == 0 && unpacked.size(1) == packed.size(1) * 16),
+                "swizzled reconstruct requires whole matrix");
     TORCH_CHECK(suh.numel() >= unpacked.size(0), "reconstruct_had: suh size");
     TORCH_CHECK(svh.numel() >= unpacked.size(1), "reconstruct_had: svh size");
 
@@ -497,7 +520,8 @@ void reconstruct_had_slice
         (const half*) suh.data_ptr(),
         (const half*) svh.data_ptr(),
         packed.size(1),
-        (int) (n_offset / 16)
+        (int) (n_offset / 16),
+        swizzled
     );
     cuda_check(cudaPeekAtLastError());
 }
@@ -508,11 +532,12 @@ void reconstruct
     at::Tensor packed,
     float K_,
     bool mcg,
-    bool mul1
+    bool mul1,
+    bool swizzled
 )
 {
     TORCH_CHECK_SHAPES(unpacked, 1, packed, 1, 16);
-    reconstruct_slice(unpacked, packed, K_, mcg, mul1, 0);
+    reconstruct_slice(unpacked, packed, K_, mcg, mul1, 0, swizzled);
 }
 
 
@@ -530,7 +555,8 @@ void reconstruct_had_batch
     at::Tensor svh_ptrs,
     float K_,
     bool mcg,
-    bool mul1
+    bool mul1,
+    bool swizzled
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
@@ -576,7 +602,8 @@ void reconstruct_had_batch
         (const half* const*) suh_ptrs.data_ptr(),
         (const half* const*) svh_ptrs.data_ptr(),
         n / 16,
-        (size_t) k * n
+        (size_t) k * n,
+        swizzled
     );
     cuda_check(cudaPeekAtLastError());
 }
@@ -593,7 +620,8 @@ void reconstruct_batch
     at::Tensor packed_ptrs,
     float K_,
     bool mcg,
-    bool mul1
+    bool mul1,
+    bool swizzled
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(unpacked.device());
@@ -633,7 +661,8 @@ void reconstruct_batch
         (half*) unpacked.data_ptr(),
         (const uint16_t* const*) packed_ptrs.data_ptr(),
         n / 16,
-        (size_t) k * n
+        (size_t) k * n,
+        swizzled
     );
     cuda_check(cudaPeekAtLastError());
 }

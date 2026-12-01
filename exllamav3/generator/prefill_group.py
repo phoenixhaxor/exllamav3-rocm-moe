@@ -65,15 +65,21 @@ class PrefillGroup:
                 e0 = batch[0]
                 try:
                     if len(batch) == 1:
-                        outs = [e0["host"].submit_prefill(e0["layer"], e0["y"], e0["sel"], e0["w"])]
+                        y0, sel0, w0 = e0["y"], e0["sel"], e0["w"]
+                        e0["y"] = e0["sel"] = e0["w"] = None
+                        outs = [e0["host"].submit_prefill(e0["layer"], y0, sel0, w0)]
+                        del y0, sel0, w0
                     else:
-                        out = e0["host"].submit_prefill(
-                            e0["layer"],
-                            torch.cat([e["y"] for e in batch], dim = 0),
-                            torch.cat([e["sel"] for e in batch], dim = 0),
-                            torch.cat([e["w"] for e in batch], dim = 0),
-                        )
-                        outs = list(out.split([e["y"].shape[0] for e in batch], dim = 0))
+                        cat_y = torch.cat([e["y"] for e in batch], dim = 0)
+                        cat_sel = torch.cat([e["sel"] for e in batch], dim = 0)
+                        cat_w = torch.cat([e["w"] for e in batch], dim = 0)
+                        sizes = [e["y"].shape[0] for e in batch]
+                        for e in batch:
+                            e["y"] = e["sel"] = e["w"] = None
+                        out = e0["host"].submit_prefill(e0["layer"], cat_y, cat_sel, cat_w)
+                        del cat_y, cat_sel, cat_w
+                        outs = [t.contiguous() for t in out.split(sizes, dim = 0)]
+                        del out
                 except BaseException as ex:
                     outs = [ex] * len(batch)
                 for e, o in zip(batch, outs):

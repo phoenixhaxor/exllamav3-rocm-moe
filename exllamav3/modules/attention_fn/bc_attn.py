@@ -59,6 +59,7 @@ _sm_count = {}
 
 
 _rdna3_attn_enable = os.environ.get("EXL3_RDNA3_ATTN", "1") != "0"
+_rdna3_qsa_min_r = int(os.environ.get("EXL3_RDNA3_QSA_MIN_R", 2))
 
 def _is_pow2(n: int) -> bool:
     return n > 0 and (n & (n - 1)) == 0
@@ -429,6 +430,7 @@ class BCAttn:
         kb, vb = (self.k_bits, self.v_bits) if self.quant else (0, 0)
         use_rdna3_qsa = (
             torch.version.hip and _rdna3_attn_enable and os.environ.get("EXL3_RDNA3_QSA", "1") != "0" and
+            rows >= _rdna3_qsa_min_r and
             self.head_dim in (128, 256) and kb == vb and kb in (0, 8) and
             abs(float(self.sm_scale) - self.head_dim ** -0.5) < 1e-5
         )
@@ -538,6 +540,7 @@ class BCAttn:
             k_sp_split = None
             if (
                 torch.version.hip and _rdna3_attn_enable and os.environ.get("EXL3_RDNA3_QSA", "1") != "0" and
+                R >= _rdna3_qsa_min_r and
                 self.head_dim in (128, 256) and kb == vb and kb in (0, 8) and
                 abs(float(self.sm_scale) - self.head_dim ** -0.5) < 1e-5
             ):
