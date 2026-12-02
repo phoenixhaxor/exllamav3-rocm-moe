@@ -663,6 +663,7 @@ class GatedDeltaNet(Module):
         self.ba_weight_t = None
         self.ba_bias = None
         self.ba_weight_filled = False
+        self._loop_ba_weights = {}
 
         self.recurrent_layers = []
         self.tp_recurrent_lookup = {}
@@ -903,6 +904,7 @@ class GatedDeltaNet(Module):
         self.ba_weight_t = None
         self.ba_bias = None
         self.ba_weight_filled = False
+        self._loop_ba_weights = {}
         self.multi_qkvz = None
         self.prealloc_qkvz_carrier = None
         self.a_log = None
@@ -1133,11 +1135,14 @@ class GatedDeltaNet(Module):
                 self.ba_bias.copy_(torch.cat([b_bias, a_bias]))
             self.ba_weight_filled = True
 
+        has_loop_lora = bool(params.get("loop_loras"))
+
         # Fused C++ path for decode with split projections, generalized over (bsz, seqlen) up to
         # (_BC_MAX_BSZ, _BC_MAX_QLEN) and over save_history (needed for MTP draft/verify). Runs
         # the entire layer in one call, replayed through an internal CUDA graph per (bsz, seqlen,
         # history) shape from the third invocation of that shape on
         if (
+            not has_loop_lora and
             self.bc_split and save_state and
             recurrent_slots is not None and
             1 <= bsz <= _BC_MAX_BSZ and 1 <= seqlen <= _BC_MAX_QLEN
@@ -1200,14 +1205,36 @@ class GatedDeltaNet(Module):
             else:
                 g = -decay * torch.where(gf > 20.0, gf, torch.log1p(torch.exp(gf)))
         else:
+            ll = params.get("loop_loras")
             if getattr(self, "multi_qkvz", None) is not None and bsz * seqlen <= 32:
                 qkv, z = self.project_qkvz_sliced(x, bsz, seqlen)
+                pack = ll.get("_gdn_qkvz_pack") if ll else None
+                if pack is not None:
+                    a_cat, b_qkv, b_z, r_qkv, fp32_eval = pack
+                    x_2d = x.reshape(-1, x.shape[-1])
+                    if fp32_eval:
+                        h = x_2d.float() @ a_cat.float()
+                        qkv.view(-1, qkv.shape[-1]).add_(h[:, :r_qkv] @ b_qkv.float())
+                        z.view(-1, z.shape[-1]).add_(h[:, r_qkv:] @ b_z.float())
+                    else:
+                        x_l = x_2d if x_2d.dtype == a_cat.dtype else x_2d.to(a_cat.dtype)
+                        h = x_l @ a_cat
+                        qkv.view(-1, qkv.shape[-1]).add_((h[:, :r_qkv] @ b_qkv).to(qkv.dtype))
+                        z.view(-1, z.shape[-1]).add_((h[:, r_qkv:] @ b_z).to(z.dtype))
             else:
                 qkv = self.qkv_proj.forward(x, params)
                 z = self.z_proj.forward(x, params)
             z = z.view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
-            b = self.b_proj.forward(x, params)
-            a = self.a_proj.forward(x, params)
+            ba_w = self._loop_ba_weights.get(params.get("layer_instance", 0)) if self._loop_ba_weights else None
+            if ba_w is not None:
+                xh = x if x.dtype == ba_w.dtype else x.to(ba_w.dtype)
+                ba_out = torch.matmul(xh, ba_w).float()
+                nv = self.num_v_heads
+                b = ba_out[..., :nv].contiguous()
+                a = ba_out[..., nv:].contiguous()
+            else:
+                b = self.b_proj.forward(x, params)
+                a = self.a_proj.forward(x, params)
 
             # Long chunks: the conv kernel reads the (bsz, seq, dim) projection in place through a transposed view
             # and converts in-kernel; the transpose + bf16 copy cost more than the convolution itself

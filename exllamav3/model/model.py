@@ -443,6 +443,8 @@ class Model(Model_TPMixin, Model_LSMixin):
     def unload(self):
         for module in self.modules:
             module.unload()
+        if getattr(self, "loop_adapter", None) is not None:
+            self.loop_adapter.unload()
         # The loader's open slab blocks must not outlive the tensors sliced from them
         self.config.stc.release_arena()
         self.active_devices = []
@@ -644,6 +646,8 @@ class Model(Model_TPMixin, Model_LSMixin):
 
             # Tensor-P load:
             else:
+                if getattr(self, "loop_adapter", None) is not None:
+                    raise NotImplementedError("EXL3_LOOP_ADAPTER is not supported with tensor_p=True")
                 if not self.caps.get("supports_tp"):
                     raise NotImplementedError(f"Tensor-parallel is not currently implemented for {self.config.architecture}")
                 if self.config.layer_map:
@@ -688,6 +692,9 @@ class Model(Model_TPMixin, Model_LSMixin):
             cache = ref()
             if cache is not None:
                 cache.initialized = True
+
+        if getattr(self, "loop_adapter", None) is not None:
+            self.loop_adapter.load_for_model(self)
 
 
     @torch.inference_mode

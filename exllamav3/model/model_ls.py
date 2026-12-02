@@ -313,6 +313,50 @@ class Model_LSMixin(ABC):
             yield
 
 
+    def _loop_pre_module(self, adapter, module, instance: int, x: torch.Tensor, params: dict, state: dict) -> torch.Tensor:
+        lid = getattr(module, "layer_idx", None)
+        cs, ce = adapter.cfg.core_start, adapter.cfg.core_end
+        if lid is not None and lid >= 0:
+            if lid == cs and instance == 0 and state["anchor"] is None:
+                state["anchor"] = x
+            if lid == cs and instance >= 1:
+                state["m_penult"] = state["m_prev"]
+                if hasattr(adapter, "apply_workspace_entry_with_unit"):
+                    x, s_unit = adapter.apply_workspace_entry_with_unit(instance, state["anchor"], state["m_prev"])
+                    state["h_all"] = adapter.prepare_pass_mixers(instance, s_unit)
+                else:
+                    x = adapter.apply_workspace_entry(instance, state["anchor"], state["m_prev"])
+                    state["h_all"] = None
+            if cs <= lid < ce and instance >= 1:
+                h_all = state.get("h_all")
+                if h_all is not None:
+                    x = adapter.apply_cross_pass_mixer_prepared(instance, lid - cs, x, h_all)
+                else:
+                    x = adapter.apply_cross_pass_mixer(instance, lid - cs, x, state["m_prev"])
+            params["loop_loras"] = adapter.get_layer_loras(lid, instance)
+        else:
+            params["loop_loras"] = None
+        return x
+
+    def _loop_post_module(self, adapter, module, instance: int, x: torch.Tensor, state: dict) -> torch.Tensor:
+        lid = getattr(module, "layer_idx", None)
+        cs, ce, T = adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes
+        if lid is not None and lid >= 0:
+            if lid == cs - 1 and instance == 0:
+                state["anchor"] = x
+            if lid == ce - 1:
+                if instance == 0:
+                    state["m0"] = x
+                    state["m_prev"] = x
+                    state["m_penult"] = x
+                else:
+                    state["m_prev"] = x
+                    state["h_all"] = None
+                    if instance == T - 1 and adapter.cfg.loop_cd_omega != 0.0:
+                        m_ref = state["m0"] if adapter.cfg.loop_cd_ref == "first" else state["m_penult"]
+                        x = adapter.apply_loop_cd(x, m_ref)
+        return x
+
     def prefill_ls(
         self,
         x: torch.Tensor,
@@ -320,15 +364,25 @@ class Model_LSMixin(ABC):
     ):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
-        for module, instance, idx in self.fwd_modules:
-            params["layer_instance"] = instance
-            pf = (idx, instance) == self.last_kv_module_idx_instance
-            params["prefill"] = pf
-            x = module.prepare_for_device(x, params)
-            x = module.forward(x, params)
-            if pf:
-                break
-        del params["prefill"]
+        adapter = getattr(self, "loop_adapter", None)
+        loop_state = {"anchor": None, "m0": None, "m_prev": None, "m_penult": None, "h_all": None} if adapter is not None else None
+        try:
+            for module, instance, idx in self.fwd_modules:
+                params["layer_instance"] = instance
+                pf = (idx, instance) == self.last_kv_module_idx_instance
+                params["prefill"] = pf
+                if adapter is not None:
+                    x = self._loop_pre_module(adapter, module, instance, x, params, loop_state)
+                x = module.prepare_for_device(x, params)
+                x = module.forward(x, params)
+                if adapter is not None:
+                    x = self._loop_post_module(adapter, module, instance, x, loop_state)
+                if pf:
+                    break
+        finally:
+            if adapter is not None:
+                params.pop("loop_loras", None)
+            params.pop("prefill", None)
         return None
 
 
@@ -341,19 +395,29 @@ class Model_LSMixin(ABC):
             h.begin_pass()
         from ..modules.transformer import TransformerBlock
         mods = self.fwd_modules
-        for i, (module, instance, idx) in enumerate(mods):
-            params["layer_instance"] = instance
-            if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
-                x = x[..., -num:, :].contiguous()
-            x = module.prepare_for_device(x, params)
-            # Let a block hand its final residual add to the next block's input norm (same device)
-            nxt = mods[i + 1][0] if i + 1 < len(mods) else None
-            params["resid_defer"] = (
-                _resid_defer_enable and type(module) is TransformerBlock and type(nxt) is TransformerBlock and
-                nxt.device == module.device
-            )
-            x = module.forward(x, params)
-        params.pop("resid_defer", None)
+        adapter = getattr(self, "loop_adapter", None)
+        loop_state = {"anchor": None, "m0": None, "m_prev": None, "m_penult": None, "h_all": None} if adapter is not None else None
+        try:
+            for i, (module, instance, idx) in enumerate(mods):
+                params["layer_instance"] = instance
+                if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
+                    x = x[..., -num:, :].contiguous()
+                if adapter is not None:
+                    x = self._loop_pre_module(adapter, module, instance, x, params, loop_state)
+                x = module.prepare_for_device(x, params)
+                # Let a block hand its final residual add to the next block's input norm (same device)
+                nxt = mods[i + 1][0] if i + 1 < len(mods) else None
+                params["resid_defer"] = (
+                    _resid_defer_enable and type(module) is TransformerBlock and type(nxt) is TransformerBlock and
+                    nxt.device == module.device
+                )
+                x = module.forward(x, params)
+                if adapter is not None:
+                    x = self._loop_post_module(adapter, module, instance, x, loop_state)
+        finally:
+            if adapter is not None:
+                params.pop("loop_loras", None)
+            params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)
         pending_abl = params.pop("resid_pending_abl", None)
         if pending is not None:

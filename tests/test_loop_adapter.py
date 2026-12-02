@@ -1,0 +1,554 @@
+from __future__ import annotations
+
+import os
+import sys
+from types import SimpleNamespace
+
+import pytest
+import torch
+
+sys.path.insert(0, os.path.dirname(os.path.dirname(os.path.abspath(__file__))))
+
+from exllamav3.model.model_ls import Model_LSMixin
+from exllamav3.modules.block_sparse_mlp_routing import RoutingCFG, routing_std_with_lora
+from exllamav3.modules.linear import Linear
+from exllamav3.modules.loop_adapter import (
+    HCCrossPassMixer,
+    HCWorkspaceEntry,
+    LoopAdapter,
+    LoopAdapterConfig,
+    apply_loop_cd_hidden,
+    fold_lora_pair,
+)
+
+
+def _ref_rms_per_stream(x: torch.Tensor, hc_count: int, eps: float = 1e-6) -> torch.Tensor:
+    d = x.shape[-1] // hc_count
+    g = x.reshape(*x.shape[:-1], hc_count, d)
+    rms = torch.sqrt(torch.mean(g * g, dim = -1, keepdim = True) + eps)
+    return rms.expand_as(g).reshape(x.shape)
+
+
+def _ref_grouped_norm(x: torch.Tensor, w: torch.Tensor, hc_count: int, eps: float = 1e-6) -> torch.Tensor:
+    d = x.shape[-1] // hc_count
+    g = x.reshape(*x.shape[:-1], hc_count, d)
+    normed = g * torch.rsqrt(torch.mean(g * g, dim = -1, keepdim = True) + eps)
+    return normed.reshape(x.shape) * w
+
+
+def _build_synthetic_ckpt(
+    *,
+    hidden: int = 32,
+    hc_count: int = 4,
+    rank: int = 8,
+    lora_rank: int = 4,
+    core_len: int = 2,
+    coda_len: int = 1,
+    n_slots: int = 7,
+    seed: int = 42,
+) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    hc_h = hidden * hc_count
+    t: dict[str, torch.Tensor] = {
+        "workspace_entry.norm_s.weight": 1.0 + 0.1 * torch.randn(hc_h, generator = g),
+        "workspace_entry.norm_a.weight": 1.0 + 0.1 * torch.randn(hc_h, generator = g),
+        "workspace_entry.entry_a": 0.05 * torch.randn(rank, hc_h * 2, generator = g),
+        "workspace_entry.entry_b": 0.05 * torch.randn(hc_h, rank, generator = g),
+        "workspace_entry.g_state_base": 0.1 * torch.randn(hc_h, generator = g),
+        "workspace_entry.g_mix_base": 0.1 * torch.randn(hc_h, generator = g),
+        "workspace_entry.g_state_pass": 0.05 * torch.randn(n_slots, hc_h, generator = g),
+        "workspace_entry.g_state_rem": 0.05 * torch.randn(n_slots, hc_h, generator = g),
+        "workspace_entry.g_mix_pass": 0.05 * torch.randn(n_slots, hc_h, generator = g),
+        "workspace_entry.g_mix_rem": 0.05 * torch.randn(n_slots, hc_h, generator = g),
+    }
+
+    submod_dims = (
+        ("linear_attn.in_proj_qkv", hidden, hidden * 2),
+        ("linear_attn.in_proj_z", hidden, hidden * 2),
+        ("linear_attn.out_proj", hidden, hidden),
+        ("self_attn.q_proj", hidden, hidden * 2),
+        ("self_attn.k_proj", hidden, hidden),
+        ("self_attn.v_proj", hidden, hidden),
+        ("self_attn.o_proj", hidden, hidden),
+        ("mlp.gate", hidden, 16),
+        ("mlp.shared_expert.gate_proj", hidden, hidden),
+        ("mlp.shared_expert.up_proj", hidden, hidden),
+        ("mlp.shared_expert.down_proj", hidden, hidden),
+    )
+
+    for s in range(core_len):
+        pfx = f"core_steps.{s}.mixer."
+        t[f"{pfx}norm.weight"] = 1.0 + 0.1 * torch.randn(hc_h, generator = g)
+        t[f"{pfx}mix_a"] = 0.05 * torch.randn(rank, hc_h, generator = g)
+        t[f"{pfx}mix_b"] = 0.05 * torch.randn(hc_h, rank, generator = g)
+        t[f"{pfx}gamma"] = 0.1 * torch.randn(hc_h, generator = g)
+        t[f"{pfx}delta_kappa"] = 0.1 * torch.randn(hc_h, generator = g)
+        t[f"{pfx}gamma_pass"] = 0.05 * torch.randn(n_slots, hc_h, generator = g)
+        t[f"{pfx}gamma_rem"] = 0.05 * torch.randn(n_slots, hc_h, generator = g)
+        t[f"{pfx}dkappa_pass"] = 0.05 * torch.randn(n_slots, hc_h, generator = g)
+        t[f"{pfx}dkappa_rem"] = 0.05 * torch.randn(n_slots, hc_h, generator = g)
+
+        for name, d_in, d_out in submod_dims:
+            lp = f"core_steps.{s}.layer.{name}"
+            t[f"{lp}.lora_a"] = 0.1 * torch.randn(lora_rank, d_in, generator = g)
+            t[f"{lp}.lora_b"] = 0.1 * torch.randn(d_out, lora_rank, generator = g)
+            t[f"{lp}.pass_delta"] = 0.05 * torch.randn(n_slots, lora_rank, generator = g)
+            t[f"{lp}.rem_delta"] = 0.05 * torch.randn(n_slots, lora_rank, generator = g)
+
+    for j in range(coda_len):
+        for name, d_in, d_out in submod_dims:
+            lp = f"coda.{j}.{name}"
+            t[f"{lp}.lora_a"] = 0.1 * torch.randn(lora_rank, d_in, generator = g)
+            t[f"{lp}.lora_b"] = 0.1 * torch.randn(d_out, lora_rank, generator = g)
+    return t
+
+
+def test_opt_in_env_flags_disabled(monkeypatch):
+    monkeypatch.delenv("EXL3_LOOP_ADAPTER", raising = False)
+    assert LoopAdapterConfig.from_env() is None
+
+    monkeypatch.setenv("EXL3_LOOP_ADAPTER", "/nonexistent/ckpt.safetensors")
+    monkeypatch.setenv("EXL3_LOOP_PASSES", "1")
+    assert LoopAdapterConfig.from_env() is None
+
+
+def test_workspace_entry_and_mixer_bit_exact():
+    hidden, hc, rank, T = 32, 4, 8, 3
+    tensors = _build_synthetic_ckpt(hidden = hidden, hc_count = hc, rank = rank, core_len = 2)
+
+    for p in range(1, T):
+        p_idx, rem_idx = p - 1, T - 1 - p
+        we = HCWorkspaceEntry(hidden, hc, rank, eps = 1e-6)
+        we.load_from_ckpt(tensors, p_idx = p_idx, rem_idx = rem_idx, per_pass = True)
+
+        mx = HCCrossPassMixer(hidden, hc, rank, eps = 1e-6)
+        mx.load_from_ckpt(tensors, step_idx = 1, p_idx = p_idx, rem_idx = rem_idx, per_pass = True)
+
+        anchor = torch.randn(2, 5, hc, hidden, dtype = torch.float32)
+        s_prev = torch.randn(2, 5, hc, hidden, dtype = torch.float32)
+        out_we = we(anchor, s_prev)
+
+        # Inline reference from vllm_looped_qwen38/layers.py
+        af = anchor.reshape(2, 5, hc * hidden)
+        sf = s_prev.reshape(2, 5, hc * hidden)
+        ns = _ref_grouped_norm(sf, tensors["workspace_entry.norm_s.weight"], hc)
+        na = _ref_grouped_norm(af, tensors["workspace_entry.norm_a.weight"], hc)
+        s_hat = ns * _ref_rms_per_stream(af, hc)
+        delta_we = (torch.cat([ns, na], dim = -1) @ tensors["workspace_entry.entry_a"].T) @ tensors["workspace_entry.entry_b"].T
+        gs = torch.tanh(
+            tensors["workspace_entry.g_state_base"]
+            + tensors["workspace_entry.g_state_pass"][p_idx]
+            + tensors["workspace_entry.g_state_rem"][rem_idx]
+        )
+        gm = (
+            tensors["workspace_entry.g_mix_base"]
+            + tensors["workspace_entry.g_mix_pass"][p_idx]
+            + tensors["workspace_entry.g_mix_rem"][rem_idx]
+        )
+        ref_we = (af + gs * (s_hat - af) + gm * delta_we).reshape_as(anchor)
+        torch.testing.assert_close(out_we, ref_we, atol = 1e-5, rtol = 1e-5)
+
+        out_mx = mx(out_we, s_prev)
+        pfx = "core_steps.1.mixer."
+        u = _ref_grouped_norm(sf, tensors[f"{pfx}norm.weight"], hc)
+        delta_mx = (u @ tensors[f"{pfx}mix_a"].T) @ tensors[f"{pfx}mix_b"].T
+        g_eff = tensors[f"{pfx}gamma"] + tensors[f"{pfx}gamma_pass"][p_idx] + tensors[f"{pfx}gamma_rem"][rem_idx]
+        dk_eff = tensors[f"{pfx}delta_kappa"] + tensors[f"{pfx}dkappa_pass"][p_idx] + tensors[f"{pfx}dkappa_rem"][rem_idx]
+        xf = out_we.reshape(2, 5, hc * hidden)
+        ref_mx = (xf + dk_eff * xf + g_eff * delta_mx).reshape_as(out_we)
+        torch.testing.assert_close(out_mx, ref_mx, atol = 1e-5, rtol = 1e-5)
+
+
+def test_fold_lora_and_loop_cd():
+    tensors = _build_synthetic_ckpt(hidden = 32, hc_count = 4, rank = 8, lora_rank = 4)
+    a_t, b_eff_t = fold_lora_pair(
+        tensors,
+        "core_steps.0.layer.linear_attn.out_proj",
+        lora_alpha = 8.0,
+        p_idx = 0,
+        rem_idx = 0,
+        per_pass = True,
+        dtype = torch.float32,
+    )
+    x = torch.randn(3, 32)
+    got = (x @ a_t) @ b_eff_t
+
+    a = tensors["core_steps.0.layer.linear_attn.out_proj.lora_a"]
+    b = tensors["core_steps.0.layer.linear_attn.out_proj.lora_b"]
+    p_d = tensors["core_steps.0.layer.linear_attn.out_proj.pass_delta"][0]
+    r_d = tensors["core_steps.0.layer.linear_attn.out_proj.rem_delta"][0]
+    scale = 8.0 / 4.0
+    ref = ((x @ a.T) * (1.0 + p_d + r_d) * scale) @ b.T
+    torch.testing.assert_close(got, ref, atol = 1e-5, rtol = 1e-5)
+
+    # Outlier channel protection in LoopCD-Hidden
+    m_cur = torch.randn(1, 3, 4, 32)
+    m_ref = torch.randn(1, 3, 4, 32)
+    m_cur_flat = m_cur.reshape(1, 3, 128)
+    m_cur_flat[0, 1, 7] = 500.0  # guaranteed massive outlier > 8*rms
+    out = apply_loop_cd_hidden(m_cur, m_ref, omega = 0.25, rms_match = True, outlier_rms_thresh = 8.0)
+    assert out.reshape(1, 3, 128)[0, 1, 7].item() == 500.0
+    assert torch.isfinite(out).all()
+
+
+def test_routing_std_with_lora_and_split_perm():
+    torch.manual_seed(0)
+    H, E, K, R = 32, 64, 8, 4
+    w_orig = torch.randn(H, E, dtype = torch.float16)
+    a_t = torch.randn(H, R, dtype = torch.float32) * 0.1
+    b_eff_t = torch.randn(R, E, dtype = torch.float32) * 0.1
+    scale = (0.5 + torch.rand(E)).bfloat16()
+    y = torch.randn(5, H, dtype = torch.float16)
+
+    perm = torch.randperm(E)
+    w_perm = w_orig[:, perm].contiguous()
+    scale_perm = scale[perm].contiguous()
+
+    def _mk_cfg(w, sc):
+        return RoutingCFG(
+            gate_tensor = w,
+            gate_tensor_t = None,
+            num_experts = E,
+            num_experts_per_tok = K,
+            router_logits_bsz1 = torch.empty((1, E), dtype = torch.half),
+            routing_weights_bsz1 = torch.empty((1, K), dtype = torch.half),
+            selected_experts_bsz1 = torch.empty((1, K), dtype = torch.long),
+            e_score_correction_bias = None,
+            e_score_bias_h = None,
+            routed_scaling_factor = None,
+            n_group = None,
+            topk_group = None,
+            per_expert_scale = sc,
+        )
+
+    sel_orig, w_out_orig = routing_std_with_lora(
+        5, _mk_cfg(w_orig, scale), y, a_t, b_eff_t, fp32_eval = True, split_perm_t = None
+    )
+    sel_perm, w_out_perm = routing_std_with_lora(
+        5, _mk_cfg(w_perm, scale_perm), y, a_t, b_eff_t, fp32_eval = True, split_perm_t = perm
+    )
+
+    # Mapped back through perm[sel_perm], indices and weights match original space identically
+    mapped_back = perm[sel_perm]
+    torch.testing.assert_close(mapped_back, sel_orig)
+    torch.testing.assert_close(w_out_perm, w_out_orig, atol = 1e-3, rtol = 1e-3)
+
+
+def test_synthetic_multipas_forward_ls_isolation():
+    hidden, hc, core_s, core_e, coda_n, T = 16, 4, 1, 3, 1, 2
+    tensors = _build_synthetic_ckpt(hidden = hidden, hc_count = hc, rank = 8, lora_rank = 4, core_len = 2, coda_len = 1)
+    cfg = LoopAdapterConfig(
+        ckpt_path = "synthetic",
+        num_passes = T,
+        core_start = core_s,
+        core_end = core_e,
+        coda_lora_layers = coda_n,
+        lora_alpha = 8.0,
+        fp32_lora_eval = True,
+        entry_rank = 8,
+        mixer_rank = 8,
+    )
+    adapter = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = tensors)
+    adapter.to("cpu")
+
+    trace = []
+
+    class DummyBlock:
+        def __init__(self, layer_idx: int):
+            self.layer_idx = layer_idx
+            self.device = torch.device("cpu")
+            self.caps = {}
+
+        def prepare_for_device(self, x, params):
+            return x
+
+        def forward(self, x, params):
+            ll = params.get("loop_loras")
+            trace.append((self.layer_idx, params["layer_instance"], ll is not None))
+            # Perturb slightly per instance to prove isolated passes diverge as expected
+            return x + (self.layer_idx + 1 + 0.01 * params["layer_instance"])
+
+    class DummyModel(Model_LSMixin):
+        def __init__(self):
+            self.config = SimpleNamespace(moe_cpu_hosts = {})
+            self.loop_adapter = adapter
+            self.modules = [DummyBlock(i) for i in range(4)]
+            self.fwd_modules = [
+                (self.modules[0], 0, 0),
+                (self.modules[1], 0, 1),
+                (self.modules[2], 0, 2),
+                (self.modules[1], 1, 1),
+                (self.modules[2], 1, 2),
+                (self.modules[3], 0, 3),
+            ]
+            self.last_kv_module_idx_instance = (3, 0)
+
+        def get_layer_instances(self, layer_idx):
+            return [(layer_idx, 0), (layer_idx, 1)] if core_s <= layer_idx < core_e else [(layer_idx, 0)]
+
+    m = DummyModel()
+    x0 = torch.randn(1, 3, hc, hidden, dtype = torch.float32)
+    params = {}
+    out = m.forward_ls(x0.clone(), params)
+
+    assert "loop_loras" not in params
+    assert trace == [
+        (0, 0, False),  # prelude: no LoRA
+        (1, 0, False),  # core pass 0: no LoRA
+        (2, 0, False),  # core pass 0: no LoRA
+        (1, 1, True),   # core pass 1: has LoRA
+        (2, 1, True),   # core pass 1: has LoRA
+        (3, 0, True),   # coda 0: has LoRA
+    ]
+    assert torch.isfinite(out).all()
+
+
+def test_linear_loop_lora_and_prefill_cleanup():
+    # Minimal mock Linear using inner nn.Module-like wrapper
+    lin = Linear(config = None, key = "test.proj", in_features = 16, out_features = 16, pad_to = 1)
+    lin.inner = SimpleNamespace(forward = lambda x, params, out_dtype=None: torch.zeros_like(x, dtype = torch.half))
+    lin.loop_lora_key = "self_attn.o_proj"
+
+    x = torch.randn(1, 3, 16, dtype = torch.half)
+    a_t = torch.randn(16, 4, dtype = torch.half) * 0.1
+    b_t = torch.randn(4, 16, dtype = torch.half) * 0.1
+
+    out_stock = lin.forward(x, {})
+    assert torch.count_nonzero(out_stock).item() == 0
+
+    params = {"loop_loras": {"self_attn.o_proj": (a_t, b_t, True)}}
+    out_loop = lin.forward(x, params)
+    ref = ((x.float() @ a_t.float()) @ b_t.float()).half()
+    torch.testing.assert_close(out_loop, ref, atol = 1e-3, rtol = 1e-3)
+
+    # Verify prefill_ls breaks at last_kv_module_idx_instance cleanly and clears loop_loras
+    class StopBlock:
+        def __init__(self, lid):
+            self.layer_idx = lid
+            self.device = torch.device("cpu")
+            self.caps = {}
+
+        def prepare_for_device(self, t, p):
+            return t
+
+        def forward(self, t, p):
+            return t + 1.0
+
+    class DummyPrefill(Model_LSMixin):
+        def __init__(self):
+            self.config = SimpleNamespace(moe_cpu_hosts = {})
+            self.loop_adapter = SimpleNamespace(
+                cfg = SimpleNamespace(core_start = 1, core_end = 2, num_passes = 2, loop_cd_omega = 0.0, loop_cd_ref = "prev"),
+                apply_workspace_entry = lambda p, a, s: s,
+                apply_cross_pass_mixer = lambda p, i, t, m: t,
+                get_layer_loras = lambda lid, inst: {"k": 1} if (lid == 1 and inst == 1) else None,
+            )
+            b0, b1, tail = StopBlock(0), StopBlock(1), StopBlock(None)
+            self.fwd_modules = [(b0, 0, 0), (b1, 0, 1), (b1, 1, 1), (tail, 0, 2)]
+            self.last_kv_module_idx_instance = (1, 1)
+
+        def get_layer_instances(self, layer_idx):
+            return [(layer_idx, 0)]
+
+    dp = DummyPrefill()
+    p_prefill = {}
+    res = dp.prefill_ls(torch.zeros(1, 2, 4, 16), p_prefill)
+    assert res is None
+    assert "loop_loras" not in p_prefill and "prefill" not in p_prefill
+
+
+def test_batched_prepared_mixers_and_packed_loras():
+    hidden, hc, rank, T = 32, 4, 8, 3
+    tensors = _build_synthetic_ckpt(hidden = hidden, hc_count = hc, rank = rank, core_len = 2, coda_len = 1)
+    cfg = LoopAdapterConfig(
+        ckpt_path = "synthetic",
+        num_passes = T,
+        core_start = 0,
+        core_end = 2,
+        coda_lora_layers = 1,
+        lora_alpha = 8.0,
+        fp32_lora_eval = True,
+        entry_rank = rank,
+        mixer_rank = rank,
+    )
+    adapter = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = tensors)
+    adapter.to("cpu")
+
+    anchor = torch.randn(2, 3, hc, hidden, dtype = torch.float32)
+    m_prev = torch.randn(2, 3, hc, hidden, dtype = torch.float32)
+    for p in range(1, T):
+        out_fast, s_unit = adapter.apply_workspace_entry_with_unit(p, anchor, m_prev)
+        out_ref = adapter.workspace_entries[p - 1](anchor, m_prev)
+        torch.testing.assert_close(out_fast, out_ref, atol = 1e-5, rtol = 1e-5)
+
+        h_all = adapter.prepare_pass_mixers(p, s_unit)
+        x_cur = out_fast
+        for s in range(2):
+            y_fast = adapter.apply_cross_pass_mixer_prepared(p, s, x_cur, h_all)
+            y_ref = adapter.cross_pass_mixers[p - 1][s](x_cur, m_prev)
+            torch.testing.assert_close(y_fast, y_ref, atol = 1e-5, rtol = 1e-5)
+            x_cur = y_fast
+
+    # Verify packed LoRAs match individual Linear LoRA projections identically
+    ll = adapter.get_layer_loras(0, 1)
+    x = torch.randn(4, hidden, dtype = torch.float32)
+    aq, bq, _ = ll["linear_attn.in_proj_qkv"]
+    az, bz, _ = ll["linear_attn.in_proj_z"]
+    a_cat, b_qkv, b_z, r_qkv, _ = ll["_gdn_qkvz_pack"]
+    h = x @ a_cat
+    torch.testing.assert_close(h[:, :r_qkv] @ b_qkv, (x @ aq) @ bq, atol = 1e-5, rtol = 1e-5)
+    torch.testing.assert_close(h[:, r_qkv:] @ b_z, (x @ az) @ bz, atol = 1e-5, rtol = 1e-5)
+
+
+def test_premerge_static_projections_parity():
+    hidden, hc, rank, E, K = 32, 4, 8, 16, 4
+    tensors = _build_synthetic_ckpt(hidden = hidden, hc_count = hc, rank = rank, core_len = 2, coda_len = 1)
+    cfg = LoopAdapterConfig(
+        ckpt_path = "synthetic",
+        num_passes = 2,
+        core_start = 0,
+        core_end = 2,
+        coda_lora_layers = 1,
+        lora_alpha = 8.0,
+        fp32_lora_eval = True,
+        entry_rank = rank,
+        mixer_rank = rank,
+    )
+    adapter = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = tensors)
+    adapter.to("cpu")
+
+    torch.manual_seed(7)
+    perm = list(torch.randperm(E).tolist())
+    perm_t = torch.tensor(perm, dtype = torch.long)
+    w_gate_base = torch.randn(hidden, E, dtype = torch.float16)
+    w_gate_perm = w_gate_base[:, perm_t].contiguous()
+    scale = (0.5 + torch.rand(E)).bfloat16()[perm_t].contiguous()
+
+    def _mk_mlp(lid):
+        rcfg = RoutingCFG(
+            gate_tensor = w_gate_perm.clone(),
+            gate_tensor_t = None,
+            num_experts = E,
+            num_experts_per_tok = K,
+            router_logits_bsz1 = torch.empty((1, E), dtype = torch.half),
+            routing_weights_bsz1 = torch.empty((1, K), dtype = torch.half),
+            selected_experts_bsz1 = torch.empty((1, K), dtype = torch.long),
+            e_score_correction_bias = None,
+            e_score_bias_h = None,
+            routed_scaling_factor = None,
+            n_group = None,
+            topk_group = None,
+            per_expert_scale = scale,
+        )
+        return SimpleNamespace(
+            routing_cfg = rcfg,
+            router_type = "std",
+            cpu_split_first = 4,
+            _split_perm = perm,
+        )
+
+    blks = [SimpleNamespace(layer_idx = i, attn = None, mlp = _mk_mlp(i)) for i in range(3)]
+    adapter.attached_blocks = blks
+
+    # Reference outputs BEFORE premerge
+    y = torch.randn(3, hidden, dtype = torch.float16)
+    a0, b0, fp0 = adapter.get_layer_loras(0, 1)["mlp.gate"]
+    ref_core_sel, ref_core_w = routing_std_with_lora(
+        3, blks[0].mlp.routing_cfg, y, a0, b0, fp32_eval = fp0, split_perm_t = perm_t
+    )
+    ac, bc, fpc = adapter.get_layer_loras(2, 0)["mlp.gate"]
+    ref_coda_sel, ref_coda_w = routing_std_with_lora(
+        3, blks[2].mlp.routing_cfg, y, ac, bc, fp32_eval = fpc, split_perm_t = perm_t
+    )
+
+    merged_r, merged_ba = adapter.premerge_static_projections()
+    assert merged_r == 3 and merged_ba == 0
+    assert "mlp.gate" not in adapter.get_layer_loras(0, 1)
+    assert "mlp.gate" not in adapter.get_layer_loras(2, 0)
+
+    # Compare merged weights against reference dense scores
+    got_core = (y.float() @ blks[0].mlp._loop_routing_cfgs[1].gate_tensor.float())
+    got_core_top, got_core_sel = torch.topk(got_core, K, dim = -1)
+    torch.testing.assert_close(got_core_sel, ref_core_sel)
+    got_coda = (y.float() @ blks[2].mlp.routing_cfg.gate_tensor.float())
+    got_coda_top, got_coda_sel = torch.topk(got_coda, K, dim = -1)
+    torch.testing.assert_close(got_coda_sel, ref_coda_sel)
+    adapter.unload()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "CUDA/ROCm required for Triton kernel parity")
+def test_gpu_triton_workspace_and_mixer_parity():
+    free_b, _ = torch.cuda.mem_get_info(0)
+    if free_b < (256 << 20):
+        pytest.skip("Insufficient free VRAM for GPU Triton test")
+
+    hidden, hc, rank, T = 2560, 4, 32, 2
+    tensors = _build_synthetic_ckpt(hidden = hidden, hc_count = hc, rank = rank, core_len = 2, coda_len = 1)
+    cfg = LoopAdapterConfig(
+        ckpt_path = "synthetic",
+        num_passes = T,
+        core_start = 0,
+        core_end = 2,
+        coda_lora_layers = 1,
+        lora_alpha = 8.0,
+        fp32_lora_eval = False,
+        entry_rank = rank,
+        mixer_rank = rank,
+    )
+    adapter = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = tensors)
+    anchor_cpu = torch.randn(1, 5, hc, hidden, dtype = torch.float32)
+    m_prev_cpu = torch.randn(1, 5, hc, hidden, dtype = torch.float32)
+
+    # CPU reference via unoptimized direct formula
+    out_ref, _ = adapter.apply_workspace_entry_with_unit(1, anchor_cpu, m_prev_cpu)
+    mx0_ref = adapter.cross_pass_mixers[0][0](out_ref, m_prev_cpu)
+
+    # GPU Triton path
+    adapter.to("cuda:0")
+    out_gpu, s_unit_gpu = adapter.apply_workspace_entry_with_unit(1, anchor_cpu.cuda(), m_prev_cpu.cuda())
+    h_all_gpu = adapter.prepare_pass_mixers(1, s_unit_gpu)
+    mx0_gpu = adapter.apply_cross_pass_mixer_prepared(1, 0, out_gpu, h_all_gpu)
+    adapter.unload()
+
+    torch.testing.assert_close(out_gpu.cpu(), out_ref, atol = 1e-4, rtol = 1e-4)
+    torch.testing.assert_close(mx0_gpu.cpu(), mx0_ref, atol = 1e-4, rtol = 1e-4)
+
+
+@pytest.mark.skipif(
+    not os.environ.get("EXL3_TEST_LOOP_CKPT"),
+    reason = "Set EXL3_TEST_LOOP_CKPT to verify against real ckpt_final.safetensors",
+)
+def test_real_checkpoint_loading_and_math(monkeypatch):
+    ckpt = os.environ["EXL3_TEST_LOOP_CKPT"]
+    monkeypatch.setenv("EXL3_LOOP_ADAPTER", ckpt)
+    monkeypatch.setenv("EXL3_LOOP_PASSES", "2")
+    cfg = SimpleNamespace(num_hidden_layers = 48, ple_layer_ids = [1], hidden_size = 2560, hc_mult = 4, rms_norm_eps = 1e-6)
+    adapter = LoopAdapter.from_env(cfg)
+    assert adapter is not None
+    assert adapter.cfg.core_start == 16 and adapter.cfg.core_end == 32
+    assert (16, 1) in adapter.layer_loras and (31, 1) in adapter.layer_loras
+    assert (32, 0) in adapter.layer_loras and (39, 0) in adapter.layer_loras
+    assert (16, 0) not in adapter.layer_loras
+
+    # Qwen3.8-Flash-Next QSA vs GDN submodule geometry check
+    l16 = adapter.layer_loras[(16, 1)]  # GDN
+    assert l16["linear_attn.in_proj_qkv"][0].shape == (2560, 16)
+    assert l16["linear_attn.in_proj_qkv"][1].shape == (16, 10240)
+    assert l16["mlp.gate"][1].shape == (16, 512)
+    l19 = adapter.layer_loras[(19, 1)]  # QSA
+    assert l19["self_attn.q_proj"][1].shape == (16, 12288)
+    assert l19["self_attn.k_proj"][1].shape == (16, 512)
+
+    dev = "cpu"
+    if torch.cuda.is_available():
+        free_b, _ = torch.cuda.mem_get_info(0)
+        if free_b > (512 << 20):
+            dev = "cuda:0"
+    adapter.to(dev)
+    anchor = torch.randn(1, 2, 4, 2560, dtype = torch.float32, device = dev)
+    m_prev = torch.randn(1, 2, 4, 2560, dtype = torch.float32, device = dev)
+    h = adapter.apply_workspace_entry(1, anchor, m_prev)
+    for i in range(16):
+        h = adapter.apply_cross_pass_mixer(1, i, h, m_prev)
+    assert h.shape == anchor.shape and torch.isfinite(h).all()
+    adapter.unload()

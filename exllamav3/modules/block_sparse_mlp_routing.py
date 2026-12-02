@@ -5,6 +5,7 @@ bucketed workspaces from the per-device static cache up to ROUTING_CACHE_ROWS ro
 buffers live in the RoutingCFG (CUDA-graph paths bake their addresses).
 """
 from __future__ import annotations
+import os
 import torch
 import torch.nn.functional as F
 from dataclasses import dataclass
@@ -14,6 +15,7 @@ from ..util.tensor import g_tensor_cache
 from ..tokenizer.mm_embedding import FIRST_MM_EMBEDDING_INDEX
 
 ROUTING_CACHE_ROWS = 128
+_routing_det_enable = os.environ.get("EXL3_ROUTING_DET", "1") != "0"
 
 
 def _routing_buffers(cfg, bsz, device, cached: bool = True):
@@ -79,7 +81,7 @@ def _gate_t(cfg):
     (weights may be deferred when the RoutingCFG is constructed)."""
     if cfg.gate_tensor_t is None:
         cfg.gate_tensor_t = cfg.gate_tensor.T.contiguous()
-    if cfg.gate_i8 is None and cfg.gate_tensor_t.dtype == torch.half:
+    if _routing_det_enable and cfg.gate_i8 is None and cfg.gate_tensor_t.dtype == torch.half:
         E, K = cfg.gate_tensor_t.shape
         cfg.gate_i8 = torch.empty((2, E, K), dtype = torch.int8, device = cfg.gate_tensor_t.device)
         cfg.gate_sb = torch.empty((E,), dtype = torch.float, device = cfg.gate_tensor_t.device)
@@ -408,3 +410,48 @@ def routing_sqrtsp_hash(bsz, cfg, y, params):
         cfg.gate_sb,
     )
     return selected_experts, routing_weights
+
+
+def routing_std_with_lora(
+    bsz: int,
+    cfg: RoutingCFG,
+    y: torch.Tensor,
+    a_t: torch.Tensor,
+    b_eff_t: torch.Tensor,
+    fp32_eval: bool = False,
+    split_perm_t: torch.Tensor | None = None,
+    params: dict | None = None,
+):
+    """Standard top-k softmax routing with a runtime low-rank gate LoRA delta.
+
+    Respects CPU-split expert column permutations (split_perm_t) so the LoRA output
+    columns align with cfg.gate_tensor's hot-to-cold expert order.
+    """
+    b_use = b_eff_t[:, split_perm_t] if split_perm_t is not None else b_eff_t
+    yf = y.float()
+    scores = torch.matmul(yf, cfg.gate_tensor.float())
+    if fp32_eval:
+        delta = (yf @ a_t.float()) @ b_use.float()
+    else:
+        y_l = y if y.dtype == a_t.dtype else y.to(a_t.dtype)
+        delta = ((y_l @ a_t) @ b_use.to(a_t.dtype)).float()
+    scores = scores + delta
+
+    if params is not None and params.get("activate_all_experts"):
+        routing_weights = torch.softmax(scores, dim = -1)
+        selected_experts = (
+            torch.arange(start = 0, end = cfg.num_experts, dtype = torch.long, device = y.device)
+            .repeat((bsz, 1))
+        )
+        if cfg.per_expert_scale is not None:
+            routing_weights = routing_weights * cfg.per_expert_scale.to(y.device).float().unsqueeze(0)
+        return selected_experts, routing_weights.half()
+
+    topk_vals, topk_indices = torch.topk(scores, cfg.num_experts_per_tok, dim = -1)
+    topk_weights = torch.softmax(topk_vals, dim = -1)
+    if cfg.per_expert_scale is not None:
+        pes = cfg.per_expert_scale
+        if pes.device != topk_indices.device:
+            pes = pes.to(topk_indices.device)
+        topk_weights = topk_weights * pes[topk_indices].float()
+    return topk_indices.long(), topk_weights.half()

@@ -620,12 +620,14 @@ class Attention(Module):
 
     def project_qkv(self, x: torch.Tensor, params: dict) -> tuple:
         bsz, q_len, dim = x.shape
+        ll = params.get("loop_loras")
+        has_loop_lora = bool(ll)
 
         if self.multi_qkv is not None and bsz * q_len <= 32:
-            q, k, v, g = self.project_qkv_sliced(x, bsz, q_len)
+            q, k, v, g = self.project_qkv_sliced(x, bsz, q_len, loop_loras = ll)
             return self.finish_qkv(q, k, v, g, bsz, q_len, params)
 
-        if self.multi_qg is None or bsz * q_len > 32:
+        if has_loop_lora or self.multi_qg is None or bsz * q_len > 32:
             q = self.q_proj.forward(x, params)
             if self.interleaved_gate:
                 if self.head_dim % 8 == 0 and q.dtype == torch.half:
@@ -673,7 +675,7 @@ class Attention(Module):
             q = qg[0].view(bsz, q_len, self.num_q_heads * self.head_dim)
             g = qg[1].view(bsz, q_len, self.num_q_heads * self.head_dim)
 
-        if self.multi_kv is None or bsz * q_len > 32:
+        if has_loop_lora or self.multi_kv is None or bsz * q_len > 32:
             k = self.k_proj.forward(x, params)
             v = self.v_proj.forward(x, params) if not self.use_k_as_v else k
 
@@ -721,7 +723,7 @@ class Attention(Module):
         return q, k, v, g
 
 
-    def project_qkv_sliced(self, x: torch.Tensor, bsz: int, q_len: int) -> tuple:
+    def project_qkv_sliced(self, x: torch.Tensor, bsz: int, q_len: int, loop_loras: dict | None = None) -> tuple:
         """All attention projections as one sliced mgemm (see SlicedMultiLinear); m <= 32 rows"""
         mq = self.multi_qkv
         m = bsz * q_len
@@ -765,6 +767,22 @@ class Attention(Module):
             mq.had_src_list,
             mq.num_src,
         )
+        if loop_loras is not None:
+            pack = loop_loras.get("_attn_qkv_pack")
+            if pack is not None:
+                a_cat, b_q, b_k, b_v, r_q, r_k, fp32_eval = pack
+                x_2d = x.view(m, -1)
+                if fp32_eval:
+                    h = x_2d.float() @ a_cat.float()
+                    qg[0].add_((h[:, :r_q] @ b_q.float()).to(qg.dtype))
+                    kv[0].add_((h[:, r_q : r_q + r_k] @ b_k.float()).to(kv.dtype))
+                    kv[1].add_((h[:, r_q + r_k :] @ b_v.float()).to(kv.dtype))
+                else:
+                    x_l = x_2d if x_2d.dtype == a_cat.dtype else x_2d.to(a_cat.dtype)
+                    h = x_l @ a_cat
+                    qg[0].add_((h[:, :r_q] @ b_q).to(qg.dtype))
+                    kv[0].add_((h[:, r_q : r_q + r_k] @ b_k).to(kv.dtype))
+                    kv[1].add_((h[:, r_q + r_k :] @ b_v).to(kv.dtype))
         if self.interleaved_gate:
             q = torch.empty((bsz, q_len, self.num_q_heads, self.head_dim), dtype = torch.half, device = x.device)
             g = torch.empty((bsz, q_len, n_q), dtype = torch.half, device = x.device)
@@ -1066,6 +1084,7 @@ class Attention(Module):
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
             _bc_attn_enable and non_causal_spans is None and
+            not params.get("loop_loras") and
             bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
         ):
             o = self.bc_attn_step(x, cache, params, block_table, cache_seqlens,

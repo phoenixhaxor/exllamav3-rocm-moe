@@ -787,7 +787,8 @@ weight sum is preserved identically.
 ### `EXL3_ROUTING_DET` (default: `1`)
 
 Enables the deterministic `int8` Ozaki router GEMM (`routing_gemm.cu`, `32.25 KB` single-stage LDS
-tile on ROCm) for `M > 1` routing passes. Set to `0` to fall back to `hgemm`.
+tile on ROCm) for `M > 1` routing passes. Set to `0` to fall back to `hgemm`, which also skips
+allocating the quantized `gate_i8` / `gate_sb` router buffers (`~120–160 MiB` VRAM saved).
 
 ### `EXL3_NGRAM_CACHE_MB` (default: `512`), `EXL3_NGRAM_THREADS` (default: `min(8, ncpu // 4)`)
 
@@ -836,4 +837,36 @@ Stages pinned-arena dynamic expert swaps (H2D unswizzle + D2H swizzle bounce buf
 on a dedicated background CUDA stream in micro-batches of `EXL3_MOE_ASYNC_SWAP_BATCH` experts while
 decode continues concurrently, committing at step boundaries via a single batched
 `install_expert_aux_multi` worker IPC per host (`0` restores synchronous per-layer sweeps).
+
+## Looped Transformer Adapter (`qwen4_exp`)
+
+Opt-in runtime execution of frozen-base Looped Transformer Adapters (such as
+`Looped-Qwen3.8-Flash-Next` with `gated_workspace` 4-stream recurrence). When `EXL3_LOOP_ADAPTER`
+is unset/empty or `EXL3_LOOP_PASSES <= 1`, the engine executes the stock 48-layer forward path
+unchanged with zero extra VRAM allocation.
+
+### `EXL3_LOOP_ADAPTER` (default: unset)
+
+Path to the looped adapter `.safetensors` checkpoint (also reads optional sibling `.json` metadata
+for `core_start`, `core_end`, `coda_lora_layers`, `lora_alpha`, `per_pass_conditioning`, `t_max`,
+and `mode`). Extra core passes reuse the base EXL3 weights and CPU MoE experts while allocating
+isolated per-pass GDN recurrent/conv states and QSA KV/indexer cache layers.
+
+### `EXL3_LOOP_PASSES` (default: `2` when `EXL3_LOOP_ADAPTER` is set)
+
+Number of recurrent passes `T` across `[core_start, core_end)` (`2..8`, or `1` to run the stock
+non-looped pass while keeping the env hook present).
+
+### `EXL3_LOOP_CD_OMEGA` (default: `0.0`), `EXL3_LOOP_FP32_LORA` (default: `0` or JSON `fp32_lora_eval`)
+
+Optional ratio-preserving LoopCD-Hidden extrapolation weight applied after the final recurrent pass
+with outlier-channel guarding, and optional FP32 evaluation for per-pass LoRA projections (`1`
+forces FP32, `0` uses FP16).
+
+### `EXL3_LOOP_TRITON` (default: `1`)
+
+Enables fused Triton kernels on ROCm/CUDA (`_triton_stream_unit_rms`, `_triton_workspace_epilogue`,
+`_triton_scale_add`) for the Looped Transformer Adapter workspace updates and cross-pass residual
+mixing (`0` forces the PyTorch/CPU fallback kernels).
+
 

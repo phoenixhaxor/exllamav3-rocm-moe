@@ -1,0 +1,981 @@
+from __future__ import annotations
+
+import json
+import math
+import os
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import TYPE_CHECKING, Any
+
+import torch
+import torch.nn as nn
+
+if TYPE_CHECKING:
+    from ..model.config import Config
+    from ..model.model import Model
+
+
+_CORE_SUBMOD_NAMES = (
+    "linear_attn.in_proj_qkv",
+    "linear_attn.in_proj_z",
+    "linear_attn.in_proj_b",
+    "linear_attn.in_proj_a",
+    "linear_attn.out_proj",
+    "self_attn.q_proj",
+    "self_attn.k_proj",
+    "self_attn.v_proj",
+    "self_attn.o_proj",
+    "mlp.gate",
+    "mlp.shared_expert.gate_proj",
+    "mlp.shared_expert.up_proj",
+    "mlp.shared_expert.down_proj",
+)
+
+_INTERNAL_PACK_KEYS = (
+    "_gdn_qkvz_pack",
+    "_attn_qkv_pack",
+    "_se_gu_pack",
+)
+
+_triton_mod = None
+_triton_checked = False
+_triton_kernels: dict[str, Any] = {}
+
+
+def _get_triton():
+    global _triton_mod, _triton_checked
+    if not _triton_checked:
+        _triton_checked = True
+        if os.environ.get("EXL3_LOOP_TRITON", "1") != "0":
+            try:
+                import triton
+                import triton.language as tl
+                _triton_mod = (triton, tl)
+            except Exception:
+                _triton_mod = None
+    return _triton_mod
+
+
+def _triton_stream_unit_rms(
+    sf: torch.Tensor,
+    af: torch.Tensor,
+    hc_count: int,
+    stream_dim: int,
+    eps: float = 1e-6,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Compute unit-RMS normalized 4-stream vectors packed into ua_cat (R, 2*H*D) and rms_a (R, H)."""
+    R = sf.shape[0]
+    hc_hidden = hc_count * stream_dim
+    ua_cat = torch.empty((R, 2 * hc_hidden), dtype = torch.float32, device = sf.device)
+    rms_a = torch.empty((R, hc_count), dtype = torch.float32, device = sf.device)
+
+    tr = _get_triton()
+    if tr is None or not sf.is_cuda:
+        sf_g = sf.reshape(R, hc_count, stream_dim)
+        af_g = af.reshape(R, hc_count, stream_dim)
+        rrms_s = torch.rsqrt(torch.mean(sf_g * sf_g, dim = -1, keepdim = True) + eps)
+        ms_a = torch.mean(af_g * af_g, dim = -1, keepdim = True) + eps
+        ua_cat[:, :hc_hidden].copy_((sf_g * rrms_s).reshape(R, hc_hidden))
+        ua_cat[:, hc_hidden:].copy_((af_g * torch.rsqrt(ms_a)).reshape(R, hc_hidden))
+        rms_a.copy_(torch.sqrt(ms_a).squeeze(-1))
+        return ua_cat, rms_a
+
+    triton, tl = tr
+    if "stream_unit_rms" not in _triton_kernels:
+        @triton.jit
+        def _k_stream_unit_rms(
+            sf_ptr, af_ptr, ua_ptr, rmsa_ptr,
+            H: tl.constexpr, D: tl.constexpr, eps: tl.constexpr, BLOCK: tl.constexpr,
+        ):
+            r = tl.program_id(0)
+            h = tl.program_id(1)
+            row_off = (r * H + h) * D
+            sum_s = tl.zeros((BLOCK,), dtype = tl.float32)
+            sum_a = tl.zeros((BLOCK,), dtype = tl.float32)
+            for off in range(0, D, BLOCK):
+                cols = off + tl.arange(0, BLOCK)
+                m = cols < D
+                sv = tl.load(sf_ptr + row_off + cols, mask = m, other = 0.0)
+                av = tl.load(af_ptr + row_off + cols, mask = m, other = 0.0)
+                sum_s += sv * sv
+                sum_a += av * av
+            ms_s = tl.sum(sum_s, axis = 0) / D + eps
+            ms_a = tl.sum(sum_a, axis = 0) / D + eps
+            rrms_s = tl.rsqrt(ms_s)
+            rrms_a = tl.rsqrt(ms_a)
+            tl.store(rmsa_ptr + r * H + h, tl.sqrt(ms_a))
+            s_out_base = r * (2 * H * D) + h * D
+            a_out_base = s_out_base + H * D
+            for off in range(0, D, BLOCK):
+                cols = off + tl.arange(0, BLOCK)
+                m = cols < D
+                sv = tl.load(sf_ptr + row_off + cols, mask = m, other = 0.0)
+                av = tl.load(af_ptr + row_off + cols, mask = m, other = 0.0)
+                tl.store(ua_ptr + s_out_base + cols, sv * rrms_s, mask = m)
+                tl.store(ua_ptr + a_out_base + cols, av * rrms_a, mask = m)
+
+        _triton_kernels["stream_unit_rms"] = _k_stream_unit_rms
+
+    BLOCK = min(1024, triton.next_power_of_2(max(32, stream_dim)))
+    _triton_kernels["stream_unit_rms"][(R, hc_count)](
+        sf, af, ua_cat, rms_a, hc_count, stream_dim, eps, BLOCK = BLOCK, num_warps = 8 if BLOCK >= 512 else 4,
+    )
+    return ua_cat, rms_a
+
+
+def _triton_workspace_epilogue(
+    af: torch.Tensor,
+    s_unit: torch.Tensor,
+    rms_a: torch.Tensor,
+    delta: torch.Tensor,
+    one_minus_gs: torch.Tensor,
+    gs_norm_s: torch.Tensor,
+    hc_count: int,
+    stream_dim: int,
+) -> torch.Tensor:
+    """Compute af * (1 - gs) + (gs * norm_s) * s_unit * rms_a + delta in one pass."""
+    R = af.shape[0]
+    tr = _get_triton()
+    if tr is None or not af.is_cuda:
+        ra = rms_a.unsqueeze(-1).expand(R, hc_count, stream_dim).reshape(R, hc_count * stream_dim)
+        return af * one_minus_gs + (gs_norm_s * s_unit) * ra + delta
+
+    triton, tl = tr
+    out = torch.empty_like(af)
+    if "ws_epilogue" not in _triton_kernels:
+        @triton.jit
+        def _k_ws_epilogue(
+            af_ptr, su_ptr, rmsa_ptr, delta_ptr, omg_ptr, gns_ptr, out_ptr,
+            H: tl.constexpr, D: tl.constexpr, BLOCK: tl.constexpr,
+        ):
+            r = tl.program_id(0)
+            h = tl.program_id(1)
+            c = tl.program_id(2)
+            cols = c * BLOCK + tl.arange(0, BLOCK)
+            m = cols < D
+            hd_off = h * D + cols
+            row_off = r * (H * D) + hd_off
+            su_off = r * (2 * H * D) + hd_off
+            ra = tl.load(rmsa_ptr + r * H + h)
+            av = tl.load(af_ptr + row_off, mask = m, other = 0.0)
+            su = tl.load(su_ptr + su_off, mask = m, other = 0.0)
+            dv = tl.load(delta_ptr + row_off, mask = m, other = 0.0)
+            omg = tl.load(omg_ptr + hd_off, mask = m, other = 0.0)
+            gns = tl.load(gns_ptr + hd_off, mask = m, other = 0.0)
+            tl.store(out_ptr + row_off, av * omg + (gns * su) * ra + dv, mask = m)
+
+        _triton_kernels["ws_epilogue"] = _k_ws_epilogue
+
+    BLOCK = min(512, triton.next_power_of_2(max(32, stream_dim)))
+    _triton_kernels["ws_epilogue"][(R, hc_count, triton.cdiv(stream_dim, BLOCK))](
+        af, s_unit, rms_a, delta, one_minus_gs, gs_norm_s, out,
+        hc_count, stream_dim, BLOCK = BLOCK, num_warps = 4,
+    )
+    return out
+
+
+def _triton_scale_add(x: torch.Tensor, scale_x: torch.Tensor, delta: torch.Tensor) -> torch.Tensor:
+    """Compute x * scale_x + delta in one kernel launch for CrossPassMixer."""
+    tr = _get_triton()
+    if tr is None or not x.is_cuda:
+        return x * scale_x + delta
+
+    triton, tl = tr
+    R, D = x.shape
+    out = torch.empty_like(x)
+    if "scale_add" not in _triton_kernels:
+        @triton.jit
+        def _k_scale_add(x_ptr, s_ptr, d_ptr, out_ptr, D: tl.constexpr, BLOCK: tl.constexpr):
+            r = tl.program_id(0)
+            c = tl.program_id(1)
+            cols = c * BLOCK + tl.arange(0, BLOCK)
+            m = cols < D
+            off = r * D + cols
+            xv = tl.load(x_ptr + off, mask = m, other = 0.0)
+            sv = tl.load(s_ptr + cols, mask = m, other = 0.0)
+            dv = tl.load(d_ptr + off, mask = m, other = 0.0)
+            tl.store(out_ptr + off, xv * sv + dv, mask = m)
+
+        _triton_kernels["scale_add"] = _k_scale_add
+
+    BLOCK = min(1024, triton.next_power_of_2(max(32, D)))
+    _triton_kernels["scale_add"][(R, triton.cdiv(D, BLOCK))](
+        x, scale_x, delta, out, D, BLOCK = BLOCK, num_warps = 8 if BLOCK >= 512 else 4,
+    )
+    return out
+
+
+def _clamp_slot(idx: int, n_slots: int, max_slot: int | None = None) -> int:
+    cap = n_slots - 1
+    if max_slot is not None:
+        cap = min(cap, max(0, int(max_slot)))
+    return max(0, min(int(idx), cap))
+
+
+def rms_per_stream(x: torch.Tensor, hc_count: int, eps: float = 1e-6) -> torch.Tensor:
+    """Per-(token, stream) RMS in FP32 broadcast across each stream of width D // hc_count."""
+    d = x.shape[-1] // hc_count
+    grouped = x.reshape(*x.shape[:-1], hc_count, d)
+    rms = torch.sqrt(torch.mean(grouped * grouped, dim = -1, keepdim = True) + eps)
+    return rms.expand_as(grouped).reshape(x.shape)
+
+
+def rms_match_fp32(src: torch.Tensor, ref: torch.Tensor, eps: float = 1e-6) -> torch.Tensor:
+    """Match per-token RMS norm of src to ref in FP32."""
+    sf = src.float()
+    rf = ref.float()
+    src_rms = torch.sqrt(torch.mean(sf * sf, dim = -1, keepdim = True) + float(eps))
+    ref_rms = torch.sqrt(torch.mean(rf * rf, dim = -1, keepdim = True) + float(eps))
+    return sf * (ref_rms / src_rms)
+
+
+def apply_loop_cd_hidden(
+    m_cur: torch.Tensor,
+    m_ref: torch.Tensor,
+    omega: float,
+    *,
+    rms_match: bool = True,
+    outlier_rms_thresh: float = 8.0,
+    eps: float = 1e-6,
+) -> torch.Tensor:
+    """Apply optional ratio-preserving LoopCD-Hidden extrapolation across flattened streams."""
+    if float(omega) == 0.0:
+        return m_cur
+    if not math.isfinite(float(omega)):
+        raise ValueError(f"omega must be finite, got {omega!r}")
+
+    orig_shape = m_cur.shape
+    orig_dtype = m_cur.dtype
+    if m_ref.shape != orig_shape:
+        raise ValueError(f"Shape mismatch: m_cur={tuple(orig_shape)}, m_ref={tuple(m_ref.shape)}")
+
+    if len(orig_shape) == 4:
+        mf = m_cur.reshape(*orig_shape[:2], orig_shape[2] * orig_shape[3]).float()
+        rf = m_ref.reshape(*orig_shape[:2], orig_shape[2] * orig_shape[3]).float()
+    else:
+        mf = m_cur.float()
+        rf = m_ref.float()
+
+    rms = torch.sqrt(torch.mean(mf * mf, dim = -1, keepdim = True) + float(eps))
+    if float(outlier_rms_thresh) > 0.0:
+        keep_mask = torch.abs(mf) <= (float(outlier_rms_thresh) * rms)
+    else:
+        keep_mask = torch.ones_like(mf, dtype = torch.bool)
+
+    delta = torch.where(keep_mask, mf - rf, torch.zeros_like(mf))
+    h_cd = mf + float(omega) * delta
+
+    if rms_match:
+        if float(outlier_rms_thresh) == 0.0:
+            h_cd = rms_match_fp32(h_cd, mf, eps = eps)
+        else:
+            km = keep_mask.to(dtype = mf.dtype)
+            cnt = km.sum(dim = -1, keepdim = True)
+            cnt_safe = cnt.clamp_min(1.0)
+            src_ms = torch.sum((h_cd * km) ** 2, dim = -1, keepdim = True) / cnt_safe
+            ref_ms = torch.sum((mf * km) ** 2, dim = -1, keepdim = True) / cnt_safe
+            scale = torch.sqrt(ref_ms + float(eps)) / torch.sqrt(src_ms + float(eps))
+            h_scaled = torch.where(cnt > 0.0, h_cd * scale, h_cd)
+            h_cd = torch.where(keep_mask, h_scaled, mf)
+
+    return h_cd.reshape(orig_shape).to(orig_dtype)
+
+
+class GroupedRMSNormFP32(nn.Module):
+    """Per-stream RMSNorm in FP32 matching GroupedRMSNorm(hc_count * hidden, hidden)."""
+
+    def __init__(self, dims: int, group_size: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.dims = int(dims)
+        self.group_size = int(group_size)
+        self.eps = float(eps)
+        self.register_buffer("weight", torch.ones(self.dims, dtype = torch.float32))
+
+    def forward(self, x: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        grouped = x.reshape(*orig_shape[:-1], -1, self.group_size)
+        normed = grouped * torch.rsqrt(torch.mean(grouped * grouped, dim = -1, keepdim = True) + self.eps)
+        return normed.reshape(orig_shape) * self.weight
+
+
+class HCWorkspaceEntry(nn.Module):
+    """4-stream Hyper-Connection recurrent entry gate with load-time norm pre-folding."""
+
+    def __init__(self, hidden_size: int, hc_count: int, rank: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.hc_count = int(hc_count)
+        self.eps = float(eps)
+        hc_hidden = self.hc_count * self.hidden_size
+        eff_rank = min(int(rank), hc_hidden)
+        self.norm_s = GroupedRMSNormFP32(hc_hidden, self.hidden_size, eps = eps)
+        self.norm_a = GroupedRMSNormFP32(hc_hidden, self.hidden_size, eps = eps)
+        self.register_buffer("entry_a_t", torch.zeros(hc_hidden * 2, eff_rank, dtype = torch.float32))
+        self.register_buffer("entry_b_t", torch.zeros(eff_rank, hc_hidden, dtype = torch.float32))
+        self.register_buffer("gs_eff", torch.zeros(hc_hidden, dtype = torch.float32))
+        self.register_buffer("gm_eff", torch.zeros(hc_hidden, dtype = torch.float32))
+
+        # Algebraically folded matrices for zero-overhead inference
+        self.register_buffer("entry_a_eff_t", torch.zeros(hc_hidden * 2, eff_rank, dtype = torch.float32))
+        self.register_buffer("entry_b_eff_t", torch.zeros(eff_rank, hc_hidden, dtype = torch.float32))
+        self.register_buffer("one_minus_gs", torch.ones(hc_hidden, dtype = torch.float32))
+        self.register_buffer("gs_norm_s", torch.zeros(hc_hidden, dtype = torch.float32))
+
+    @torch.no_grad()
+    def load_from_ckpt(
+        self,
+        tensors: dict[str, torch.Tensor],
+        *,
+        p_idx: int,
+        rem_idx: int,
+        per_pass: bool,
+        max_slot: int | None = None,
+    ) -> None:
+        gs = tensors["workspace_entry.g_state_base"].float().clone()
+        gm = tensors["workspace_entry.g_mix_base"].float().clone()
+        if per_pass and "workspace_entry.g_state_pass" in tensors:
+            ns = tensors["workspace_entry.g_state_pass"].shape[0]
+            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
+            gs = gs + tensors["workspace_entry.g_state_pass"][pi].float() + tensors["workspace_entry.g_state_rem"][ri].float()
+            gm = gm + tensors["workspace_entry.g_mix_pass"][pi].float() + tensors["workspace_entry.g_mix_rem"][ri].float()
+
+        nw_s = tensors["workspace_entry.norm_s.weight"].float()
+        nw_a = tensors["workspace_entry.norm_a.weight"].float()
+        ea_t = tensors["workspace_entry.entry_a"].float().t().contiguous()
+        eb_t = tensors["workspace_entry.entry_b"].float().t().contiguous()
+        gs_tanh = torch.tanh(gs)
+
+        self.norm_s.weight.copy_(nw_s)
+        self.norm_a.weight.copy_(nw_a)
+        self.entry_a_t.copy_(ea_t)
+        self.entry_b_t.copy_(eb_t)
+        self.gs_eff.copy_(gs_tanh)
+        self.gm_eff.copy_(gm)
+
+        nw_cat = torch.cat([nw_s, nw_a], dim = 0).unsqueeze(1)
+        self.entry_a_eff_t.copy_(nw_cat * ea_t)
+        self.entry_b_eff_t.copy_(eb_t * gm.unsqueeze(0))
+        self.one_minus_gs.copy_(1.0 - gs_tanh)
+        self.gs_norm_s.copy_(gs_tanh * nw_s)
+
+    def forward_with_unit(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+        """Compute updated 4-stream state and return (out, s_unit [R, H*D]) for mixer reuse."""
+        orig_shape = anchor.shape
+        orig_dtype = anchor.dtype
+        hc_hidden = self.hc_count * self.hidden_size
+        af = anchor.reshape(-1, hc_hidden).float().contiguous()
+        sf = s_prev.reshape(-1, hc_hidden).float().contiguous()
+
+        ua_cat, rms_a = _triton_stream_unit_rms(sf, af, self.hc_count, self.hidden_size, eps = self.eps)
+        delta = (ua_cat @ self.entry_a_eff_t) @ self.entry_b_eff_t
+        s_unit = ua_cat[:, :hc_hidden]
+        out = _triton_workspace_epilogue(
+            af, s_unit, rms_a, delta, self.one_minus_gs, self.gs_norm_s, self.hc_count, self.hidden_size,
+        )
+        return out.reshape(orig_shape).to(orig_dtype), s_unit
+
+    def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        out, _ = self.forward_with_unit(anchor, s_prev)
+        return out
+
+
+class HCCrossPassMixer(nn.Module):
+    """4-stream Hyper-Connection cross-pass mixer with norm/gamma pre-folding."""
+
+    def __init__(self, hidden_size: int, hc_count: int, rank: int, eps: float = 1e-6) -> None:
+        super().__init__()
+        self.hidden_size = int(hidden_size)
+        self.hc_count = int(hc_count)
+        self.rank = min(int(rank), self.hc_count * self.hidden_size)
+        hc_hidden = self.hc_count * self.hidden_size
+        self.norm = GroupedRMSNormFP32(hc_hidden, self.hidden_size, eps = eps)
+        self.register_buffer("mix_a_t", torch.zeros(hc_hidden, self.rank, dtype = torch.float32))
+        self.register_buffer("mix_b_t", torch.zeros(self.rank, hc_hidden, dtype = torch.float32))
+        self.register_buffer("g_eff", torch.zeros(hc_hidden, dtype = torch.float32))
+        self.register_buffer("dk_eff", torch.zeros(hc_hidden, dtype = torch.float32))
+
+        # Algebraically folded matrices
+        self.register_buffer("mix_a_eff_t", torch.zeros(hc_hidden, self.rank, dtype = torch.float32))
+        self.register_buffer("mix_b_eff_t", torch.zeros(self.rank, hc_hidden, dtype = torch.float32))
+        self.register_buffer("scale_x", torch.ones(hc_hidden, dtype = torch.float32))
+
+    @torch.no_grad()
+    def load_from_ckpt(
+        self,
+        tensors: dict[str, torch.Tensor],
+        *,
+        step_idx: int,
+        p_idx: int,
+        rem_idx: int,
+        per_pass: bool,
+        max_slot: int | None = None,
+    ) -> None:
+        pfx = f"core_steps.{step_idx}.mixer."
+        g = tensors[f"{pfx}gamma"].float().clone()
+        dk = tensors[f"{pfx}delta_kappa"].float().clone()
+        if per_pass and f"{pfx}gamma_pass" in tensors:
+            ns = tensors[f"{pfx}gamma_pass"].shape[0]
+            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
+            g = g + tensors[f"{pfx}gamma_pass"][pi].float() + tensors[f"{pfx}gamma_rem"][ri].float()
+            dk = dk + tensors[f"{pfx}dkappa_pass"][pi].float() + tensors[f"{pfx}dkappa_rem"][ri].float()
+
+        nw = tensors[f"{pfx}norm.weight"].float()
+        ma_t = tensors[f"{pfx}mix_a"].float().t().contiguous()
+        mb_t = tensors[f"{pfx}mix_b"].float().t().contiguous()
+
+        self.norm.weight.copy_(nw)
+        self.mix_a_t.copy_(ma_t)
+        self.mix_b_t.copy_(mb_t)
+        self.g_eff.copy_(g)
+        self.dk_eff.copy_(dk)
+
+        self.mix_a_eff_t.copy_(nw.unsqueeze(1) * ma_t)
+        self.mix_b_eff_t.copy_(mb_t * g.unsqueeze(0))
+        self.scale_x.copy_(1.0 + dk)
+
+    def forward_from_latent(self, x: torch.Tensor, h_step: torch.Tensor) -> torch.Tensor:
+        """Apply mixer update using precomputed latent h_step = m_prev_unit @ mix_a_eff_t."""
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+        hc_hidden = self.hc_count * self.hidden_size
+        xf = x.reshape(-1, hc_hidden).float().contiguous()
+        delta = h_step @ self.mix_b_eff_t
+        out = _triton_scale_add(xf, self.scale_x, delta)
+        return out.reshape(orig_shape).to(orig_dtype)
+
+    def forward(self, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
+        orig_shape = x.shape
+        orig_dtype = x.dtype
+        hc_hidden = self.hc_count * self.hidden_size
+        mf = m_prev.reshape(-1, hc_hidden).float()
+        u = self.norm(mf)
+        h_step = u @ self.mix_a_t
+        xf = x.reshape(-1, hc_hidden).float().contiguous()
+        delta = h_step @ self.mix_b_eff_t
+        out = _triton_scale_add(xf, self.scale_x, delta)
+        return out.reshape(orig_shape).to(orig_dtype)
+
+
+def fold_lora_pair(
+    tensors: dict[str, torch.Tensor],
+    key_prefix: str,
+    *,
+    lora_alpha: float,
+    p_idx: int | None,
+    rem_idx: int | None,
+    per_pass: bool,
+    dtype: torch.dtype = torch.float16,
+    max_slot: int | None = None,
+) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """Fold (lora_a, lora_b) + optional pass/rem conditioning into (a_t [in, r], b_eff_t [r, out])."""
+    ka = f"{key_prefix}.lora_a"
+    kb = f"{key_prefix}.lora_b"
+    if ka not in tensors or kb not in tensors:
+        return None
+    a = tensors[ka].float()  # (r, in)
+    b = tensors[kb].float()  # (out, r)
+    rank = a.shape[0]
+    scale = (lora_alpha / float(rank)) if (rank > 0 and lora_alpha > 0.0) else (1.0 if rank > 0 else 0.0)
+
+    gate = torch.ones(rank, dtype = torch.float32)
+    if per_pass and p_idx is not None and rem_idx is not None:
+        kp = f"{key_prefix}.pass_delta"
+        kr = f"{key_prefix}.rem_delta"
+        if kp in tensors and kr in tensors:
+            ns = tensors[kp].shape[0]
+            pi, ri = _clamp_slot(p_idx, ns, max_slot), _clamp_slot(rem_idx, ns, max_slot)
+            gate = gate + tensors[kp][pi].float() + tensors[kr][ri].float()
+
+    b_eff = b * (gate * scale).unsqueeze(0)  # (out, r)
+    return a.t().to(dtype).contiguous(), b_eff.t().to(dtype).contiguous()
+
+
+@dataclass
+class LoopAdapterConfig:
+    ckpt_path: str
+    num_passes: int = 2
+    core_start: int = 16
+    core_end: int = 32
+    coda_lora_layers: int = 8
+    lora_alpha: float = 32.0
+    per_pass_conditioning: bool = True
+    fp32_lora_eval: bool = False
+    mode: str = "gated_workspace"
+    mixer_rank: int = 128
+    entry_rank: int = 128
+    t_max: int | None = None
+    loop_cd_omega: float = 0.0
+    loop_cd_ref: str = "prev"
+    loop_cd_rms_match: bool = True
+    loop_cd_outlier_thresh: float = 8.0
+
+    @classmethod
+    def from_env(cls) -> LoopAdapterConfig | None:
+        ckpt = os.environ.get("EXL3_LOOP_ADAPTER", "").strip()
+        if not ckpt:
+            return None
+        passes_raw = os.environ.get("EXL3_LOOP_PASSES", "2").strip()
+        num_passes = int(passes_raw) if passes_raw else 2
+        if num_passes <= 1:
+            return None
+        if num_passes > 8:
+            raise ValueError(f"EXL3_LOOP_PASSES={num_passes} exceeds maximum 8")
+
+        ckpt_file = Path(os.path.expanduser(ckpt))
+        meta: dict[str, Any] = {}
+        json_path = ckpt_file.with_suffix(".json")
+        if json_path.is_file():
+            with open(json_path, "r", encoding = "utf-8") as f:
+                raw_json = json.load(f)
+            meta = raw_json.get("loop_config", raw_json) if isinstance(raw_json, dict) else {}
+
+        omega_raw = os.environ.get("EXL3_LOOP_CD_OMEGA", "").strip()
+        omega = float(omega_raw) if omega_raw else float(meta.get("loop_cd_omega", 0.0) or 0.0)
+
+        fp32_raw = os.environ.get("EXL3_LOOP_FP32_LORA", "").strip()
+        fp32_eval = (fp32_raw != "0") if fp32_raw else bool(meta.get("fp32_lora_eval", False))
+
+        return cls(
+            ckpt_path = str(ckpt_file),
+            num_passes = num_passes,
+            core_start = int(meta.get("core_start", 16)),
+            core_end = int(meta.get("core_end", 32)),
+            coda_lora_layers = int(meta.get("coda_lora_layers", 8)),
+            lora_alpha = float(meta.get("lora_alpha", 32.0)),
+            per_pass_conditioning = bool(meta.get("per_pass_conditioning", True)),
+            fp32_lora_eval = fp32_eval,
+            mode = str(meta.get("mode", "gated_workspace")),
+            mixer_rank = int(meta.get("mixer_rank", 128)),
+            entry_rank = int(meta.get("entry_rank", 128)),
+            t_max = int(meta["t_max"]) if meta.get("t_max") is not None else None,
+            loop_cd_omega = omega,
+            loop_cd_ref = str(meta.get("loop_cd_ref", "prev")),
+            loop_cd_rms_match = bool(meta.get("loop_cd_rms_match", True)),
+        )
+
+
+class LoopAdapter:
+    """Runtime container for a frozen-base Looped Transformer Adapter (qwen4_exp).
+
+    Thread/greenlet safe: holds only immutable pre-folded adapter weights/buffers;
+    all per-forward states (anchor, m0, m_prev, m_penult, h_all) live on caller stack frames.
+    """
+
+    def __init__(
+        self,
+        cfg: LoopAdapterConfig,
+        hidden_size: int,
+        hc_count: int,
+        rms_norm_eps: float = 1e-6,
+        tensors: dict[str, torch.Tensor] | None = None,
+    ) -> None:
+        self.cfg = cfg
+        self.hidden_size = int(hidden_size)
+        self.hc_count = int(hc_count)
+        self.rms_norm_eps = float(rms_norm_eps)
+        self.device: torch.device | None = None
+
+        cs, ce, T = cfg.core_start, cfg.core_end, cfg.num_passes
+        if not (0 <= cs < ce):
+            raise ValueError(f"Invalid loop core range [{cs}, {ce})")
+        if cfg.mode != "gated_workspace":
+            raise ValueError(f"Unsupported loop mode {cfg.mode!r}; expected 'gated_workspace'")
+
+        self.workspace_entries = nn.ModuleList()
+        self.cross_pass_mixers = nn.ModuleList()
+        self.mix_a_all: list[torch.Tensor] = []
+        self.layer_loras: dict[tuple[int, int], dict[str, Any]] = {}
+        self.attached_blocks: list[Any] = []
+        self._merged_extra_bytes = 0
+
+        if tensors is None:
+            import safetensors.torch as st_torch
+            if not Path(cfg.ckpt_path).is_file():
+                raise FileNotFoundError(f"EXL3_LOOP_ADAPTER checkpoint not found: {cfg.ckpt_path}")
+            tensors = st_torch.load_file(cfg.ckpt_path, device = "cpu")
+
+        max_slot = (max(0, int(cfg.t_max) - 2) if (cfg.t_max is not None and int(cfg.t_max) >= 2) else None)
+        lora_dtype = torch.float32 if cfg.fp32_lora_eval else torch.float16
+
+        for p in range(1, T):
+            p_idx = p - 1
+            rem_idx = T - 1 - p
+
+            we = HCWorkspaceEntry(self.hidden_size, self.hc_count, cfg.entry_rank, eps = self.rms_norm_eps)
+            we.load_from_ckpt(
+                tensors,
+                p_idx = p_idx,
+                rem_idx = rem_idx,
+                per_pass = cfg.per_pass_conditioning,
+                max_slot = max_slot,
+            )
+            self.workspace_entries.append(we)
+
+            pass_mixers = nn.ModuleList()
+            for step_i in range(ce - cs):
+                mx = HCCrossPassMixer(self.hidden_size, self.hc_count, cfg.mixer_rank, eps = self.rms_norm_eps)
+                mx.load_from_ckpt(
+                    tensors,
+                    step_idx = step_i,
+                    p_idx = p_idx,
+                    rem_idx = rem_idx,
+                    per_pass = cfg.per_pass_conditioning,
+                    max_slot = max_slot,
+                )
+                pass_mixers.append(mx)
+
+                layer_loras: dict[str, Any] = {}
+                for submod in _CORE_SUBMOD_NAMES:
+                    folded = fold_lora_pair(
+                        tensors,
+                        f"core_steps.{step_i}.layer.{submod}",
+                        lora_alpha = cfg.lora_alpha,
+                        p_idx = p_idx,
+                        rem_idx = rem_idx,
+                        per_pass = cfg.per_pass_conditioning,
+                        dtype = lora_dtype,
+                        max_slot = max_slot,
+                    )
+                    if folded is not None:
+                        layer_loras[submod] = (folded[0], folded[1], cfg.fp32_lora_eval)
+                if layer_loras:
+                    self._pack_layer_dict(layer_loras)
+                    self.layer_loras[(cs + step_i, p)] = layer_loras
+
+            self.cross_pass_mixers.append(pass_mixers)
+            self.mix_a_all.append(torch.cat([mx.mix_a_eff_t for mx in pass_mixers], dim = 1).contiguous())
+
+        for j in range(cfg.coda_lora_layers):
+            layer_loras = {}
+            for submod in _CORE_SUBMOD_NAMES:
+                folded = fold_lora_pair(
+                    tensors,
+                    f"coda.{j}.{submod}",
+                    lora_alpha = cfg.lora_alpha,
+                    p_idx = None,
+                    rem_idx = None,
+                    per_pass = False,
+                    dtype = lora_dtype,
+                    max_slot = max_slot,
+                )
+                if folded is not None:
+                    layer_loras[submod] = (folded[0], folded[1], cfg.fp32_lora_eval)
+            if layer_loras:
+                self._pack_layer_dict(layer_loras)
+                self.layer_loras[(ce + j, 0)] = layer_loras
+
+    @staticmethod
+    def _pack_layer_dict(ldict: dict[str, Any]) -> None:
+        """Build multi-projection packed A-matrix tuples on a layer LoRA dict."""
+        for k in _INTERNAL_PACK_KEYS:
+            ldict.pop(k, None)
+
+        if "linear_attn.in_proj_qkv" in ldict and "linear_attn.in_proj_z" in ldict:
+            aq, bq, fq = ldict["linear_attn.in_proj_qkv"]
+            az, bz, fz = ldict["linear_attn.in_proj_z"]
+            ldict["_gdn_qkvz_pack"] = (
+                torch.cat([aq, az], dim = 1).contiguous(),
+                bq.contiguous(),
+                bz.contiguous(),
+                aq.shape[1],
+                bool(fq or fz),
+            )
+
+        if "self_attn.q_proj" in ldict and "self_attn.k_proj" in ldict and "self_attn.v_proj" in ldict:
+            aq, bq, fq = ldict["self_attn.q_proj"]
+            ak, bk, fk = ldict["self_attn.k_proj"]
+            av, bv, fv = ldict["self_attn.v_proj"]
+            ldict["_attn_qkv_pack"] = (
+                torch.cat([aq, ak, av], dim = 1).contiguous(),
+                bq.contiguous(),
+                bk.contiguous(),
+                bv.contiguous(),
+                aq.shape[1],
+                ak.shape[1],
+                bool(fq or fk or fv),
+            )
+
+        if "mlp.shared_expert.gate_proj" in ldict and "mlp.shared_expert.up_proj" in ldict:
+            ag, bg, fg = ldict["mlp.shared_expert.gate_proj"]
+            au, bu, fu = ldict["mlp.shared_expert.up_proj"]
+            ldict["_se_gu_pack"] = (
+                torch.cat([ag, au], dim = 1).contiguous(),
+                bg.contiguous(),
+                bu.contiguous(),
+                ag.shape[1],
+                bool(fg or fu),
+            )
+
+    @classmethod
+    def from_env(cls, config: Config) -> LoopAdapter | None:
+        cfg = LoopAdapterConfig.from_env()
+        if cfg is None:
+            return None
+
+        num_layers = int(getattr(config, "num_hidden_layers", 0))
+        if num_layers > 0 and cfg.core_end > num_layers:
+            raise ValueError(f"Loop core_end={cfg.core_end} exceeds model num_hidden_layers={num_layers}")
+        ple_ids = list(getattr(config, "ple_layer_ids", None) or [])
+        for pid in ple_ids:
+            if (int(pid) - 1) >= cfg.core_start:
+                raise ValueError(
+                    f"PLE layer {pid} (0-indexed {int(pid) - 1}) must precede loop core_start={cfg.core_start}"
+                )
+
+        hidden_size = int(getattr(config, "hidden_size"))
+        hc_count = int(getattr(config, "hc_mult", getattr(config, "hc_count", 4)))
+        eps = float(getattr(config, "rms_norm_eps", 1e-6))
+        return cls(cfg, hidden_size = hidden_size, hc_count = hc_count, rms_norm_eps = eps)
+
+    def attach_to_qwen4_blocks(self, modules: list[Any]) -> None:
+        """Tag target Linear submodules in core and coda blocks with loop_lora_key."""
+        cs, ce = self.cfg.core_start, self.cfg.core_end
+        coda_end = ce + self.cfg.coda_lora_layers
+        for mod in modules:
+            lid = getattr(mod, "layer_idx", None)
+            if lid is None or lid < 0 or not (cs <= lid < coda_end):
+                continue
+            attn = getattr(mod, "attn", None)
+            if attn is not None:
+                for attr, lkey in (
+                    ("qkv_proj", "linear_attn.in_proj_qkv"),
+                    ("z_proj", "linear_attn.in_proj_z"),
+                    ("b_proj", "linear_attn.in_proj_b"),
+                    ("a_proj", "linear_attn.in_proj_a"),
+                    ("o_proj", "linear_attn.out_proj"),
+                ):
+                    if hasattr(attn, attr) and hasattr(attn, "conv1d_weight"):
+                        lin = getattr(attn, attr)
+                        if lin is not None:
+                            lin.loop_lora_key = lkey
+                if not hasattr(attn, "conv1d_weight"):
+                    for attr, lkey in (
+                        ("q_proj", "self_attn.q_proj"),
+                        ("k_proj", "self_attn.k_proj"),
+                        ("v_proj", "self_attn.v_proj"),
+                        ("o_proj", "self_attn.o_proj"),
+                    ):
+                        lin = getattr(attn, attr, None)
+                        if lin is not None:
+                            lin.loop_lora_key = lkey
+            mlp = getattr(mod, "mlp", None)
+            if mlp is not None:
+                rg = getattr(mlp, "routing_gate", None)
+                if rg is not None:
+                    rg.loop_lora_key = "mlp.gate"
+                se = getattr(mlp, "shared_experts", None)
+                if se is not None:
+                    for list_attr, lkey in (
+                        ("gates", "mlp.shared_expert.gate_proj"),
+                        ("ups", "mlp.shared_expert.up_proj"),
+                        ("downs", "mlp.shared_expert.down_proj"),
+                    ):
+                        lst = getattr(se, list_attr, None)
+                        if lst and len(lst) == 1:
+                            lst[0].loop_lora_key = lkey
+            self.attached_blocks.append(mod)
+
+    def vram_bytes(self) -> int:
+        total = self._merged_extra_bytes
+        for p in list(self.workspace_entries.parameters()) + list(self.workspace_entries.buffers()):
+            total += p.numel() * p.element_size()
+        for p in list(self.cross_pass_mixers.parameters()) + list(self.cross_pass_mixers.buffers()):
+            total += p.numel() * p.element_size()
+        for ma in self.mix_a_all:
+            total += ma.numel() * ma.element_size()
+        for ldict in self.layer_loras.values():
+            for k, val in ldict.items():
+                if k in _INTERNAL_PACK_KEYS:
+                    # Only count a_cat; b_* shares storage with the base dict entries
+                    total += val[0].numel() * val[0].element_size()
+                else:
+                    total += val[0].numel() * val[0].element_size() + val[1].numel() * val[1].element_size()
+        return total
+
+    def to(self, device: torch.device | str) -> LoopAdapter:
+        dev = torch.device(device)
+        self.workspace_entries.to(dev)
+        self.cross_pass_mixers.to(dev)
+        self.mix_a_all = [ma.to(dev) for ma in self.mix_a_all]
+        for ldict in self.layer_loras.values():
+            for k, val in list(ldict.items()):
+                if k in _INTERNAL_PACK_KEYS:
+                    continue
+                ldict[k] = (val[0].to(dev), val[1].to(dev), val[2])
+            self._pack_layer_dict(ldict)
+        for blk in self.attached_blocks:
+            mlp = getattr(blk, "mlp", None)
+            if mlp is not None and hasattr(mlp, "_loop_split_perm_t"):
+                mlp._loop_split_perm_t = None
+        self.device = dev
+        return self
+
+    def premerge_static_projections(self) -> tuple[int, int]:
+        """Merge small router gates and FP16 GDN b/a LoRAs into per-instance weights once loaded."""
+        cs, ce, T = self.cfg.core_start, self.cfg.core_end, self.cfg.num_passes
+        merged_routers = 0
+        merged_ba = 0
+        extra_bytes = 0
+
+        for blk in self.attached_blocks:
+            lid = getattr(blk, "layer_idx", None)
+            if lid is None or lid < 0:
+                continue
+            instances = range(1, T) if cs <= lid < ce else (0,)
+
+            mlp = getattr(blk, "mlp", None)
+            rcfg = getattr(mlp, "routing_cfg", None) if mlp is not None else None
+            if rcfg is not None and getattr(mlp, "router_type", None) == "std":
+                perm_t = None
+                if getattr(mlp, "cpu_split_first", None) is not None and getattr(mlp, "_split_perm", None) is not None:
+                    perm_t = torch.tensor(mlp._split_perm, dtype = torch.long, device = rcfg.gate_tensor.device)
+                for inst in instances:
+                    ll = self.layer_loras.get((lid, inst))
+                    if not ll or "mlp.gate" not in ll:
+                        continue
+                    a_t, b_eff_t, _ = ll.pop("mlp.gate")
+                    b_use = b_eff_t.to(rcfg.gate_tensor.device)[:, perm_t] if perm_t is not None else b_eff_t.to(rcfg.gate_tensor.device)
+                    merged_w = (rcfg.gate_tensor.float() + (a_t.to(rcfg.gate_tensor.device).float() @ b_use.float())).half().contiguous()
+                    if inst == 0:
+                        rcfg.gate_tensor = merged_w
+                        rcfg.gate_tensor_t = None
+                        rcfg.gate_i8 = None
+                        rcfg.gate_sb = None
+                    else:
+                        if not hasattr(mlp, "_loop_routing_cfgs"):
+                            mlp._loop_routing_cfgs = {}
+                        mlp._loop_routing_cfgs[inst] = replace(
+                            rcfg,
+                            gate_tensor = merged_w,
+                            gate_tensor_t = None,
+                            gate_i8 = None,
+                            gate_sb = None,
+                        )
+                        extra_bytes += merged_w.numel() * merged_w.element_size()
+                    merged_routers += 1
+
+            attn = getattr(blk, "attn", None)
+            if (
+                attn is not None and
+                getattr(attn, "b_proj", None) is not None and getattr(attn, "a_proj", None) is not None and
+                attn.b_proj.quant_type == "fp16" and attn.a_proj.quant_type == "fp16" and
+                attn.b_proj.inner.get_bias_tensor() is None and attn.a_proj.inner.get_bias_tensor() is None
+            ):
+                wb_base = None
+                wa_base = None
+                for inst in instances:
+                    ll = self.layer_loras.get((lid, inst))
+                    if not ll:
+                        continue
+                    pb = ll.get("linear_attn.in_proj_b")
+                    pa = ll.get("linear_attn.in_proj_a")
+                    if pb is None and pa is None:
+                        continue
+                    if wb_base is None:
+                        wb_base = attn.b_proj.inner.get_weight_tensor().float()
+                        wa_base = attn.a_proj.inner.get_weight_tensor().float()
+                    wb = wb_base + ((pb[0].to(wb_base.device).float() @ pb[1].to(wb_base.device).float()) if pb is not None else 0.0)
+                    wa = wa_base + ((pa[0].to(wa_base.device).float() @ pa[1].to(wa_base.device).float()) if pa is not None else 0.0)
+                    ll.pop("linear_attn.in_proj_b", None)
+                    ll.pop("linear_attn.in_proj_a", None)
+                    ba_merged = torch.cat([wb, wa], dim = -1).half().contiguous()
+                    if not hasattr(attn, "_loop_ba_weights"):
+                        attn._loop_ba_weights = {}
+                    attn._loop_ba_weights[inst] = ba_merged
+                    extra_bytes += ba_merged.numel() * ba_merged.element_size()
+                    merged_ba += 1
+
+        self._merged_extra_bytes = extra_bytes
+        return merged_routers, merged_ba
+
+    def load_for_model(self, model: Model) -> None:
+        core_dev = None
+        for m in model.modules:
+            if getattr(m, "layer_idx", None) == self.cfg.core_start and getattr(m, "device", None) is not None:
+                core_dev = m.device
+                break
+        if core_dev is None:
+            core_dev = getattr(model, "output_device", None) or torch.device("cuda:0" if torch.cuda.is_available() else "cpu")
+        self.to(core_dev)
+        merged_r, merged_ba = self.premerge_static_projections()
+        mb = self.vram_bytes() / (1024.0 * 1024.0)
+        eff_layers = getattr(model.config, "num_hidden_layers", 48) + (self.cfg.num_passes - 1) * (self.cfg.core_end - self.cfg.core_start)
+        print(
+            f" -- LoopAdapter loaded on {core_dev}: T={self.cfg.num_passes} "
+            f"(core [{self.cfg.core_start}..{self.cfg.core_end}), eff_layers={eff_layers}, "
+            f"coda={self.cfg.coda_lora_layers}, omega={self.cfg.loop_cd_omega}, "
+            f"merged_routers={merged_r}, merged_ba={merged_ba}, {mb:.1f} MiB)",
+            flush = True,
+        )
+
+    def unload(self) -> None:
+        for blk in self.attached_blocks:
+            mlp = getattr(blk, "mlp", None)
+            if mlp is not None and hasattr(mlp, "_loop_routing_cfgs"):
+                mlp._loop_routing_cfgs = {}
+            attn = getattr(blk, "attn", None)
+            if attn is not None and hasattr(attn, "_loop_ba_weights"):
+                attn._loop_ba_weights = {}
+        self._merged_extra_bytes = 0
+        self.to("cpu")
+        self.device = None
+
+    def get_layer_loras(self, layer_idx: int | None, instance: int) -> dict[str, Any] | None:
+        if layer_idx is None or layer_idx < 0:
+            return None
+        return self.layer_loras.get((layer_idx, instance))
+
+    def apply_workspace_entry_with_unit(
+        self,
+        pass_idx: int,
+        anchor: torch.Tensor,
+        s_prev: torch.Tensor,
+    ) -> tuple[torch.Tensor, torch.Tensor]:
+        if self.device is not None:
+            if anchor.device != self.device:
+                anchor = anchor.to(self.device)
+            if s_prev.device != self.device:
+                s_prev = s_prev.to(self.device)
+        return self.workspace_entries[pass_idx - 1].forward_with_unit(anchor, s_prev)
+
+    def apply_workspace_entry(self, pass_idx: int, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
+        out, _ = self.apply_workspace_entry_with_unit(pass_idx, anchor, s_prev)
+        return out
+
+    def prepare_pass_mixers(self, pass_idx: int, m_prev_unit: torch.Tensor) -> torch.Tensor:
+        """Project m_prev_unit once across all core mixer A matrices for this pass."""
+        ma = self.mix_a_all[pass_idx - 1]
+        if m_prev_unit.device != ma.device:
+            m_prev_unit = m_prev_unit.to(ma.device)
+        return m_prev_unit @ ma
+
+    def apply_cross_pass_mixer_prepared(
+        self,
+        pass_idx: int,
+        step_idx: int,
+        x: torch.Tensor,
+        h_all: torch.Tensor,
+    ) -> torch.Tensor:
+        mx = self.cross_pass_mixers[pass_idx - 1][step_idx]
+        if self.device is not None and x.device != self.device:
+            x = x.to(self.device)
+        r = mx.rank
+        h_step = h_all[:, step_idx * r : (step_idx + 1) * r]
+        return mx.forward_from_latent(x, h_step)
+
+    def apply_cross_pass_mixer(self, pass_idx: int, step_idx: int, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
+        if self.device is not None:
+            if x.device != self.device:
+                x = x.to(self.device)
+            if m_prev.device != self.device:
+                m_prev = m_prev.to(self.device)
+        return self.cross_pass_mixers[pass_idx - 1][step_idx](x, m_prev)
+
+    def apply_loop_cd(self, m_cur: torch.Tensor, m_ref: torch.Tensor) -> torch.Tensor:
+        return apply_loop_cd_hidden(
+            m_cur,
+            m_ref,
+            self.cfg.loop_cd_omega,
+            rms_match = self.cfg.loop_cd_rms_match,
+            outlier_rms_thresh = self.cfg.loop_cd_outlier_thresh,
+        )

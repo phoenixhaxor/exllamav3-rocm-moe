@@ -744,9 +744,11 @@ class GatedMLP(Module):
             r = [qs] if qs is not None else range(0, self.num_slices)
             d = None
 
+            ll = params.get("loop_loras")
+            has_loop_lora = bool(ll)
             for s in r:
 
-                if self.bc is not None and bsz * q_len <= MAX_BSZN:
+                if not has_loop_lora and self.bc is not None and bsz * q_len <= MAX_BSZN:
                     d = torch.empty_like(x, dtype = out_dtype or self.out_dtype)
                     xv = x.view(1, bsz * q_len, dim)     # local view: x itself feeds every slice
                     self.bc.run_bszN(xv, d.view(xv.shape))
@@ -783,6 +785,20 @@ class GatedMLP(Module):
                         -1,
                         0,
                         1, None, None)
+                    if has_loop_lora:
+                        pack = ll.get("_se_gu_pack")
+                        if pack is not None:
+                            a_cat, b_gate, b_up, r_gate, fp32_eval = pack
+                            x_2d = xv.view(bsz * q_len, dim)
+                            if fp32_eval:
+                                h = x_2d.float() @ a_cat.float()
+                                gu[0].add_((h[:, :r_gate] @ b_gate.float()).to(gu.dtype))
+                                gu[1].add_((h[:, r_gate:] @ b_up.float()).to(gu.dtype))
+                            else:
+                                x_l = x_2d if x_2d.dtype == a_cat.dtype else x_2d.to(a_cat.dtype)
+                                h = x_l @ a_cat
+                                gu[0].add_((h[:, :r_gate] @ b_gate).to(gu.dtype))
+                                gu[1].add_((h[:, r_gate:] @ b_up).to(gu.dtype))
                     g = gu[0].view(bsz, q_len, self.multi_gu[s].out_features)
                     u = gu[1].view(bsz, q_len, self.multi_gu[s].out_features)
 

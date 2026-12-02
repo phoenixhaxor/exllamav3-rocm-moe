@@ -313,6 +313,54 @@ class Qwen4ExpModel(Model):
         })
         self.recurrent_state_cls = GDNState
 
+        from ..modules.loop_adapter import LoopAdapter
+        self.loop_adapter = LoopAdapter.from_env(config)
+        if self.loop_adapter is not None:
+            self.loop_adapter.attach_to_qwen4_blocks(self.modules)
+
+    @override
+    def get_layer_instances(self, layer_idx):
+        adapter = getattr(self, "loop_adapter", None)
+        if adapter is None:
+            return super().get_layer_instances(layer_idx)
+        if layer_idx is not None and adapter.cfg.core_start <= layer_idx < adapter.cfg.core_end:
+            return [(layer_idx, p) for p in range(adapter.cfg.num_passes)]
+        return [(layer_idx, 0)]
+
+    @override
+    def prepare_layer_map(self):
+        adapter = getattr(self, "loop_adapter", None)
+        if adapter is None:
+            return super().prepare_layer_map()
+        if self.config.layer_map or self.config.layer_map_str:
+            raise ValueError("EXL3_LOOP_ADAPTER cannot be combined with a manual layer_map")
+
+        cs, ce, T = adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes
+        pre, core, post = [], [], []
+        for orig_idx, m in enumerate(self.modules):
+            lid = getattr(m, "layer_idx", None)
+            if lid is not None and lid >= 0:
+                if lid < cs:
+                    pre.append((m, 0, orig_idx))
+                elif lid < ce:
+                    core.append((orig_idx, m))
+                else:
+                    post.append((m, 0, orig_idx))
+            else:
+                if not core and not post:
+                    pre.append((m, 0, orig_idx))
+                else:
+                    post.append((m, 0, orig_idx))
+
+        relayered = list(pre)
+        for p in range(T):
+            for orig_idx, m in core:
+                relayered.append((m, p, orig_idx))
+        relayered.extend(post)
+
+        self.fwd_modules = relayered
+        self.last_kv_module_idx_instance = (self.last_kv_module_idx, 0)
+
     @override
     def prepare_inputs(self, input_ids: torch.Tensor, params: dict) -> torch.Tensor:
         input_ids = prepare_for_attn(input_ids, params)

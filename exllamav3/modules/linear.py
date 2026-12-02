@@ -97,6 +97,7 @@ class Linear(Module):
         self.qgroup = qgroup or key
         self.lora_a_tensors = {}
         self.lora_b_tensors = {}
+        self.loop_lora_key: str | None = None
 
         # in_features_unpadded < in_features is handled at runtime: inputs narrower than the
         # (padded) weight are zero-extended in forward(). allow_input_padding marks layers whose
@@ -612,7 +613,10 @@ class Linear(Module):
         if self.qmap and "capture" in params:
             self.capture_H(x, params)
 
-        if self.lora_a_tensors:
+        ll = params.get("loop_loras")
+        loop_pair = ll.get(self.loop_lora_key) if (ll is not None and self.loop_lora_key is not None) else None
+
+        if self.lora_a_tensors or loop_pair is not None:
             lora_input = x
         else:
             lora_input = None
@@ -626,7 +630,7 @@ class Linear(Module):
             x = x[..., :self.out_features_unpadded].contiguous()
 
         if lora_input is not None:
-            self.apply_lora(lora_input, x)
+            self.apply_lora(lora_input, x, loop_pair)
 
         if self.pre_scale != 1.0:
             x *= self.pre_scale
@@ -637,7 +641,7 @@ class Linear(Module):
         return x
 
 
-    def apply_lora(self, lora_input: torch.Tensor, x: torch.Tensor):
+    def apply_lora(self, lora_input: torch.Tensor, x: torch.Tensor, loop_pair: tuple | None = None):
         orig_shape = lora_input.shape
         flat = lora_input.view(-1, orig_shape[-1])
         for lora, a in self.lora_a_tensors.items():
@@ -646,6 +650,14 @@ class Linear(Module):
                 lora_in = flat if flat.dtype == a.dtype else flat.to(a.dtype)
                 delta = lora_in @ a @ b
                 x += delta.view(*orig_shape[:-1], -1).to(x.dtype)
+        if loop_pair is not None:
+            a_t, b_eff_t, fp32_eval = loop_pair
+            if fp32_eval:
+                delta = (flat.float() @ a_t.float()) @ b_eff_t.float()
+            else:
+                lora_in = flat if flat.dtype == a_t.dtype else flat.to(a_t.dtype)
+                delta = (lora_in @ a_t) @ b_eff_t
+            x += delta.view(*orig_shape[:-1], -1).to(x.dtype)
 
 
     def quant_format_id(self):

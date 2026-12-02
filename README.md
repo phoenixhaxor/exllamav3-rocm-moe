@@ -53,6 +53,43 @@ and costs no expert slots.
 
 A Q4 cache for the MTP layer saves almost nothing (one attention layer) and did not help acceptance.
 
+### Looped Transformer Adapter (`qwen4_exp`, `EXL3_LOOP_ADAPTER`, 2026-12-02)
+
+Adds opt-in runtime execution of frozen-base Looped Transformer Adapters (such as [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), MIT, `gated_workspace` 4-stream recurrence) on `Qwen3.8-Flash-Next` (`qwen4_exp`) without modifying base EXL3 weights. When `EXL3_LOOP_ADAPTER` is unset/empty or `EXL3_LOOP_PASSES=1`, the engine executes the stock 48-layer forward path with zero extra VRAM or runtime cost.
+
+- **Architecture & runtime switches (`exllamav3/modules/loop_adapter.py`, `qwen4_exp.py`, `model.py`, `model_ls.py`):** Replays the core block `[16..32)` `T` times (`T=2` -> 64 effective layers across `[0..16) -> 2×[16..32) -> [32..48)`) with per-pass LoRA deltas and a coda `[40..48)` while isolating GDN recurrent/conv states and QSA KV/indexer cache layers per pass inside greenlet-safe stack-local `loop_state` (`prefill_ls` / `forward_ls`, safe alongside `EXL3_MB_OVERLAP=1` and `EXL3_PREFILL_GROUP=1`).
+- **ROCm/CUDA fast paths & pre-merging (`linear.py`, `gated_delta_net.py`, `attn.py`, `mlp.py`, `block_sparse_mlp.py`, `block_sparse_mlp_routing.py`):**
+  - **Algebraically pre-folded `HCWorkspaceEntry` & batched `HCCrossPassMixer` (`prepare_pass_mixers`):** Reuses one unit-RMS stream tensor across all 16 workspace updates and collapses all 16 cross-pass mixer projections into a single `(10240, 2048)` GEMM per pass.
+  - **Fused Triton kernels (`EXL3_LOOP_TRITON=1`, CPU fallback built in):** `_triton_stream_unit_rms`, `_triton_workspace_epilogue`, and `_triton_scale_add` cut Python/PyTorch elementwise launch overhead on ROCm/CUDA.
+  - **Load-time static pre-merging:** Folds all 24 MoE router LoRAs (respecting `cpu_moe_split` `_split_perm`, keeping native C++ `ext.routing_std`) and all 18 FP16 GDN `b/a` LoRAs (1 GEMM instead of 6) at load time (`merged_routers=24, merged_ba=18`).
+  - **Multi-projection LoRA packing & VRAM recovery:** Packs per-pass LoRAs alongside fused `multi_qkvz` / `multi_qkv` / `multi_gu` EXL3 MGEMMs instead of breaking fusion, and skips unused `gate_i8` / `gate_sb` allocation when `EXL3_ROUTING_DET=0` (`~120–160 MiB` VRAM saved).
+  - **Served swap cadence tuning:** `EXL3_MOE_CPU_SWAP_INTERVAL=512`–`1024` and `EXL3_MOE_CPU_SWAP_HYST=1.5` curb unnecessary mid-conversation swap thrashing under agent/loop workloads.
+
+**Opt-in mode toggle:**
+
+```bash
+# Enable Looped T=2 mode (64 effective layers)
+export EXL3_LOOP_ADAPTER=/path/to/looped-adapter/ckpt_final.safetensors
+export EXL3_LOOP_PASSES=2
+export EXL3_LOOP_CD_OMEGA=0.0
+
+# Instant rollback to stock 48-layer engine (no weight changes needed)
+export EXL3_LOOP_PASSES=1   # or unset EXL3_LOOP_ADAPTER
+```
+
+**Unit & GPU parity verification (`HIP_VISIBLE_DEVICES=0`, `tests/test_loop_adapter.py`):** **10/10 passed in 1.41 s** (exact workspace/mixer pre-folding math, pre-merged routers with `_split_perm`, packed MGEMM LoRAs, greenlet isolation, GPU Triton kernel parity, and real `ckpt_final.safetensors` verification via `EXL3_TEST_LOOP_CKPT`); `tests/test_routing_gemm_det.py`: **4/4 OK**.
+
+**Live A/B comparison on `Qwen3.8-Flash-Next` 3.05 bpw YaRN x2 (`:8098`, `max_batch_size: 5`, `temp=0.1`, alongside live traffic, `305 W` power cap):**
+
+| Mode (5-Slot Pool) | 128K Prompt (`126,934` tok) | 128K Output & Reasoning Reduction | 128K Decode (`MTP 2`) | Single-Slot Peak / Short Tool | VRAM Peak (Post-128K) |
+|---|---|---|---|---|---|
+| **Stock `T=1`** (`48L`, `512K`, `mcs=362`) | `973.5 T/s` (`130.4 s`) | `1,061` tok (`3/3` pass) | `57.8 T/s` (`18.4 s`, `83.5%` MTP) | `58.1 T/s` (`1.69 s`) | `~25.2 / 25.75 GB` |
+| **Unoptimized `T=2`** (`64L`, `512K`, `mcs=382`) | `724.7 T/s` (`175.2 s`) | `305` tok (**-71%**, `3/3` pass) | `22.2 T/s` (`13.7 s`, `87.4%` MTP) | `35.0 T/s` peak / `30.4 T/s` tool | `~25.5 / 25.75 GB` (`99%`) |
+| **Optimized `T=2`** (`64L`, `262K`, `mcs=378`) | `764.9 T/s` (`165.9 s`) | `301` tok (**-72%**, `3/3` pass) | **`38.9 T/s` (+75% vs unopt, `7.74 s`)**, `85.8%` MTP | **`48.4 T/s`** peak / `37.7 T/s` tool | **`24.35 / 25.75 GB` (`94%`, `1.40 GB` free)** |
+| **Optimized `T=2` (Served)** (`64L`, `512K`, `mcs=378`) | `765.0 T/s` (`165.9 s`) | `373` tok (**-65%**, `3/3` pass) | `29.8 T/s` (`12.5 s`, `78%` MTP, concurrent jobs) | **`49.9 T/s`** peak / `25.5 T/s` tool (`2.98 s`) | **`24.92 / 25.75 GB` (`96%`, `835 MB` free)** |
+
+*Notes:* At `T=2` (`64` effective layers vs `48`), prefill pays ~`+33%` layer count per token, while decoding outputs ~`65–72%` fewer thinking/filler tokens on structured long-context tasks with high MTP acceptance (`78–87%`), making total decode time faster than stock `T=1` on the 128K agentic check (`7.74–12.53 s` vs `18.35 s`). An unconstrained reasoning-heavy `algo_think` stress prompt (`180 s` client wall budget) streamed `10,563` thinking chars cleanly at 5-slot `512K` alongside concurrent requests without OOM or hang.
+
 ### Phase 2 Optimizations: Fused EXL3-WMMA Prefill, THP Hugepages, Water-Filling, Grouped Prefill & Async Swap (2026-12-01)
 
 Building on the RDNA3 + AVX-512 foundation below, Optimizations **#1–#6** eliminate weight reconstruction global-memory traffic, maximize 2 MB hugepage backing, rebalance GPU/CPU expert residency, fix concurrent grouped prefill isolation, and move midstream dynamic expert swaps off the decode critical path:
@@ -921,6 +958,16 @@ verification from ~45 ms to ~14 ms per round.
 | `EXL3_PREFILL_GROUP`, `EXL3_PREFILL_GROUP_LOG` | 0, 0 | prompt chunks of several jobs that fit in one chunk run their CPU/streamed experts once over all rows (needs `greenlet`); `_LOG` prints each group |
 | `EXL3_MB_OVERLAP`, `EXL3_MB_OVERLAP_MIN` | 0 (1 in the served launcher), 3 | decode batches of at least MIN rows as two micro-batches interleaved per CPU-split MoE layer (needs `greenlet`); `seq` = same split without interleaving |
 | `EXL3_KV_STREAM_STATS`, `EXL3_KV_STREAM_VERIFY` | 0, 0 | print slot hit counters every N calls; check every streamed read against the host copy (debug, slow) |
+| `EXL3_ROUTING_DET` | 1 (0 in the served launcher) | 1 = deterministic int8 Ozaki router GEMM; 0 = FP16->FP32 `hgemm` (skips `gate_i8`/`gate_sb` allocation, saving ~120–160 MiB VRAM) |
+| `EXL3_MOE_TAIL_RENORM` | 1 | when `EXL3_MOE_TAIL_SKIP > 0`, rescale kept routing weights per row back to sum 1.0 |
+| `EXL3_RDNA3_WMMA`, `EXL3_RDNA3_FUSED_BMM`, `EXL3_RDNA3_QSA`, `EXL3_RDNA3_QSA_MIN_R` | 1, 1, 1, 2 | RDNA3 Wave32 WMMA, fused EXL3-WMMA batched MoE linear (pre-fill `<= 256` rows), and native Wave32 QSA attention for `R >= 2` |
+| `EXL3_MOE_WATERFILL`, `EXL3_MOE_DIRECT_SWIZZLE` | 1, 1 | water-filling per-layer GPU slot budget across MoE groups; direct swizzled reconstruct without `native_slots` |
+| `EXL3_MOE_ASYNC_SWAP`, `EXL3_MOE_ASYNC_SWAP_BATCH` | 1, 12 | stage H2D/D2H dynamic expert swaps asynchronously on a side stream in 12-expert micro-batches (`0` = sync sweeps) |
+| `EXL3_MOE_CPU_SWAP_INTERVAL`, `EXL3_MOE_CPU_SWAP_HYST` | 256, 1.5 (512–1024 in served launcher) | minimum token/step interval and hysteresis multiplier for workload-adaptive CPU/GPU expert swaps |
+| `EXL3_NGRAM_CACHE_MB`, `EXL3_NGRAM_THREADS` | 512, min(8, ncpu//4) | 64-shard 4-way RAM row cache in front of disk-streamed n-gram `pread`s and worker thread cap |
+| `EXL3_LOOP_ADAPTER` | unset | opt-in path to a Looped Transformer Adapter `.safetensors` (+ optional sibling `.json`) for `qwen4_exp` (`empty` = stock 48-layer model, zero overhead) |
+| `EXL3_LOOP_PASSES` | 2 (when adapter set) | number of core loop passes `T` (`2..8`; `1` runs the stock 48-layer forward without changing weights) |
+| `EXL3_LOOP_CD_OMEGA`, `EXL3_LOOP_FP32_LORA`, `EXL3_LOOP_TRITON` | 0.0, 0, 1 | optional LoopCD-Hidden extrapolation weight, FP32 per-pass LoRA toggle, and fused Triton workspace/mixer kernels |
 
 ## Tests and benchmarks (`rocm_tests/`)
 
@@ -965,6 +1012,8 @@ verification from ~45 ms to ~14 ms per round.
 | `prune_api.py <url> <tag>` | a ~100K conversation built over 30 turns, then an early turn rewritten: first-token time of the re-read (checkpoint reuse) |
 | `stash_ladder_unit.py` | recurrent checkpoint retention (ladder vs LRU) on a mock page table, CPU only |
 | `iqbench_data.py`, `iqbench.py <url> <name>` | capability benchmark through an OpenAI endpoint: MMLU-Pro, MATH-500 level 4-5, HumanEval (executed), thinking on, resumable |
+| `tests/test_loop_adapter.py` | Looped Transformer Adapter (`qwen4_exp`) unit & GPU Triton parity suite (pre-merged routers/GDN `ba`, packed LoRAs, greenlet isolation, optional real checkpoint check via `EXL3_TEST_LOOP_CKPT`) |
+| `tests/test_routing_gemm_det.py` | deterministic int8 Ozaki router GEMM invariance across batch sizes and repeated runs (run with `HIP_VISIBLE_DEVICES=0` on multi-GPU systems with iGPU) |
 
 Model paths default to `models/...` or `EXL3_MODEL_DIR` / `EXL3_DRAFT_DIR`. Greedy speculative decoding
 produces the same text as plain decoding for the DFlash2 path in these tests.
@@ -1184,5 +1233,6 @@ is single-stream at 4 bpw (330 tok/s is the 16-stream aggregate).
 - exllamav3 by turboderp and contributors, MIT License (see [LICENSE](LICENSE)); this fork keeps it.
 - TabbyAPI (AGPL-3.0) is not included; `rocm/tabbyapi/` only contains patches and config files.
 - Models by the Qwen team, EXL3 quants and DFlash2 draft by Mia-AiLab (see their model cards for licenses).
+- Looped Transformer Adapter architecture & checkpoint (`alesha-pro/Looped-Qwen3.8-Flash-Next`), MIT License.
 - The KV streaming design (host-authoritative K/V, block slots with a clock sweep, staged prefill) follows Strata by
   Niko1221 and contributors (MIT); the implementation here is written for exllamav3's paged cache and Triton readers.

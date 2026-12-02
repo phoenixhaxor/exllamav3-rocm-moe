@@ -19,7 +19,7 @@ from ..util import profile_opt
 from ..util.tensor import g_tensor_cache, buffered_interleaved_arange
 from .block_sparse_mlp_routing import (
     RoutingCFG, ROUTING_ACT_SIGMOID, ROUTING_ACT_SQRTSP,
-    routing_std, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
+    routing_std, routing_std_with_lora, routing_std_bias, routing_ds3, routing_dots, routing_sqrtsp, routing_sqrtsp_hash,
 )
 
 # Row capacity of the fused MoE kernel's per-group temp buffers (experts with more assigned
@@ -481,6 +481,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.mtile_ok = False
         self.fused_rows = TEMP_ROWS_FUSED
         self.batch_recon = None
+        self._loop_routing_cfgs = {}
         self._cpu_init_state()
 
     @override
@@ -996,7 +997,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
                 st["out"] = g_tensor_cache.get(self.device, (RDNA3_MOE_MAX_TOKENS, H), torch.float, "rdna3_moe_out")
         return st["ok"]
 
-    def _rdna3_moe_forward(self, y, bsz, selected_experts, routing_weights, eshape):
+    def _rdna3_moe_forward(self, y, bsz, selected_experts, routing_weights, eshape, skip_shared: bool = False):
         """Returns (routed sum incl. the shared expert when fused, shared expert fused)"""
         st = self._rdna3_moe_state
         sel = selected_experts
@@ -1007,6 +1008,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             g_tensor_cache.get(self.device, st["out"].shape, torch.float, "rdna3_moe_out")
         out = out[:bsz]
         mg, mu, md = self.multi_gate, self.multi_up, self.multi_down
+        sh_tab = None if skip_shared else st["sh"]
+        sh_gate = None if skip_shared else st["sh_gate"]
+        k_sh = 0.0 if skip_shared else st["K_sh"]
         ok = ext.exl3_rdna3_moe_decode(
             y.contiguous(), sel.contiguous(), w.contiguous(),
             mg.ptrs_trellis, mg.ptrs_suh, mg.ptrs_svh,
@@ -1015,10 +1019,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             float(mu.K), float(md.K), bool(mu.mcg), bool(mu.mul1),
             self.num_local_experts or self.num_experts,
             st["tabs"], st["c_gu"], st["c_d"], out,
-            st["sh"], st["sh_gate"], st["K_sh"],
+            sh_tab, sh_gate, k_sh,
         )
         assert ok, "exl3_rdna3_moe_decode declined a shape it was set up for"
-        return out.view(eshape), st["sh"] is not None
+        return out.view(eshape), (sh_tab is not None)
 
     @override
     def unload(self):
@@ -1043,6 +1047,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         self.per_expert_scale = None
         self.bcast_sel_bsz1 = None
         self.bcast_weights_bsz1 = None
+        self._loop_routing_cfgs = {}
         super().unload()
 
 
@@ -1065,13 +1070,22 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # Shape of the routed sum: the experts' width is the latent width in a latent MoE
         eshape = x.shape[:-1] + (self.expert_size,)
 
+        ll = params.get("loop_loras")
+        has_shared_lora = bool(
+            ll and (
+                "mlp.shared_expert.gate_proj" in ll
+                or "mlp.shared_expert.up_proj" in ll
+                or "mlp.shared_expert.down_proj" in ll
+            )
+        )
+
         # Eligibility for the fused decode kernels (bsz 1..MAX_BSZN): computed up front so it
         # can override the f_threshold-based routing below (bsz>=f_threshold would otherwise
         # always fall through to the exl3_moe/dense path first, capping this tier's reach at
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
-        bszn_eligible = _bszn_enable and self.bc is not None and bsz <= MAX_BSZN
+        bszn_eligible = _bszn_enable and self.bc is not None and bsz <= MAX_BSZN and not (has_shared_lora and self.bc_sh_exp)
 
         # Routing
         if self.router_pre_norm:
@@ -1080,7 +1094,26 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             z = y
 
         if self.routing_gate is not None:
-            selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
+            loop_rcfg = self._loop_routing_cfgs.get(params.get("layer_instance", 0)) if self._loop_routing_cfgs else None
+            if loop_rcfg is not None:
+                selected_experts, routing_weights = self.routing_fn(bsz, loop_rcfg, z, params)
+            else:
+                gate_lora = ll.get("mlp.gate") if ll else None
+                if gate_lora is not None and self.router_type == "std":
+                    split_perm_t = None
+                    if self.cpu_split_first is not None and self._split_perm is not None:
+                        split_perm_t = getattr(self, "_loop_split_perm_t", None)
+                        if split_perm_t is None or split_perm_t.device != y.device:
+                            split_perm_t = torch.tensor(self._split_perm, dtype = torch.long, device = y.device)
+                            self._loop_split_perm_t = split_perm_t
+                    selected_experts, routing_weights = routing_std_with_lora(
+                        bsz, self.routing_cfg, z,
+                        gate_lora[0], gate_lora[1], gate_lora[2],
+                        split_perm_t = split_perm_t,
+                        params = params,
+                    )
+                else:
+                    selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
         elif bsz == 1:
             # Stable broadcast targets rather than per-call allocations
             if self.bcast_sel_bsz1 is None:
@@ -1137,7 +1170,9 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
 
         # RDNA3 decode path
         elif rdna3_moe:
-            final_hidden_states, bc_sh_exp = self._rdna3_moe_forward(y, bsz, selected_experts, routing_weights, eshape)
+            final_hidden_states, bc_sh_exp = self._rdna3_moe_forward(
+                y, bsz, selected_experts, routing_weights, eshape, skip_shared = has_shared_lora
+            )
 
         # Torch/C++/fused path
         elif (
