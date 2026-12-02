@@ -857,11 +857,15 @@ isolated per-pass GDN recurrent/conv states and QSA KV/indexer cache layers.
 Number of recurrent passes `T` across `[core_start, core_end)` (`2..8`, or `1` to run the stock
 non-looped pass while keeping the env hook present).
 
-### `EXL3_LOOP_CD_OMEGA` (default: `0.0`), `EXL3_LOOP_FP32_LORA` (default: `0` or JSON `fp32_lora_eval`)
+### `EXL3_LOOP_CD_OMEGA` (default: `0.0`), `EXL3_LOOP_FP32_LORA` (default: `0` or JSON `fp32_lora_eval`), `EXL3_LOOP_FP32_MIXER` (default: `0`)
 
-Optional ratio-preserving LoopCD-Hidden extrapolation weight applied after the final recurrent pass
-with outlier-channel guarding, and optional FP32 evaluation for per-pass LoRA projections (`1`
-forces FP32, `0` uses FP16).
+`EXL3_LOOP_CD_OMEGA` enables ratio-preserving LoopCD-Hidden extrapolation after the final
+recurrent pass with outlier-channel guarding (`0.15` recommended served value on `qwen4_exp` to
+trim reasoning length without accuracy loss). `EXL3_LOOP_FP32_LORA` forces FP32 (`1`) or FP16 (`0`)
+for per-pass LoRA projections. `EXL3_LOOP_FP32_MIXER` defaults to `0`, storing folded workspace and
+cross-pass mixer projection matrices in FP16 with FP32 norms/scales and FP32 accumulation inside the
+native-dtype Triton kernels, deduplicating `mix_a_all` and packed LoRA `A` views (`~166.4 MiB` total
+adapter footprint after router/`ba` pre-merge, down from `518.2 MiB`); set to `1` for FP32 mixer weights.
 
 ### `EXL3_LOOP_TRITON` (default: `1`)
 

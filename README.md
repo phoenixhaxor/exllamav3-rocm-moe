@@ -60,7 +60,8 @@ Adds opt-in runtime execution of frozen-base Looped Transformer Adapters (such a
 - **Architecture & runtime switches (`exllamav3/modules/loop_adapter.py`, `qwen4_exp.py`, `model.py`, `model_ls.py`):** Replays the core block `[16..32)` `T` times (`T=2` -> 64 effective layers across `[0..16) -> 2×[16..32) -> [32..48)`) with per-pass LoRA deltas and a coda `[40..48)` while isolating GDN recurrent/conv states and QSA KV/indexer cache layers per pass inside greenlet-safe stack-local `loop_state` (`prefill_ls` / `forward_ls`, safe alongside `EXL3_MB_OVERLAP=1` and `EXL3_PREFILL_GROUP=1`).
 - **ROCm/CUDA fast paths & pre-merging (`linear.py`, `gated_delta_net.py`, `attn.py`, `mlp.py`, `block_sparse_mlp.py`, `block_sparse_mlp_routing.py`):**
   - **Algebraically pre-folded `HCWorkspaceEntry` & batched `HCCrossPassMixer` (`prepare_pass_mixers`):** Reuses one unit-RMS stream tensor across all 16 workspace updates and collapses all 16 cross-pass mixer projections into a single `(10240, 2048)` GEMM per pass.
-  - **Fused Triton kernels (`EXL3_LOOP_TRITON=1`, CPU fallback built in):** `_triton_stream_unit_rms`, `_triton_workspace_epilogue`, and `_triton_scale_add` cut Python/PyTorch elementwise launch overhead on ROCm/CUDA.
+  - **Fused Triton kernels (`EXL3_LOOP_TRITON=1`, native FP16/BF16/FP32 I/O, CPU fallback built in):** `_triton_stream_unit_rms`, `_triton_workspace_epilogue`, and `_triton_scale_add` read/write native `float16` activations with FP32 register accumulation, cutting Python/PyTorch elementwise launch and cast overhead on ROCm/CUDA.
+  - **VRAM deduplication & FP16 mixer weights (`EXL3_LOOP_FP32_MIXER=0`, `-351.8 MiB` saved):** Removes duplicate pre-fold workspace/mixer buffers, stores folded `entry`/`mix` matrices in FP16 while keeping `gamma`/`delta_kappa`/`g_mix` scales in FP32, drops per-layer `mix_a_eff_t` once stacked into `mix_a_all`, and aliases base LoRA `A` views onto packed MGEMM tensors — shrinking adapter VRAM from `518.2 MiB` down to **`166.4 MiB`** (`123.0 MiB` pre-merge).
   - **Load-time static pre-merging:** Folds all 24 MoE router LoRAs (respecting `cpu_moe_split` `_split_perm`, keeping native C++ `ext.routing_std`) and all 18 FP16 GDN `b/a` LoRAs (1 GEMM instead of 6) at load time (`merged_routers=24, merged_ba=18`).
   - **Multi-projection LoRA packing & VRAM recovery:** Packs per-pass LoRAs alongside fused `multi_qkvz` / `multi_qkv` / `multi_gu` EXL3 MGEMMs instead of breaking fusion, and skips unused `gate_i8` / `gate_sb` allocation when `EXL3_ROUTING_DET=0` (`~120–160 MiB` VRAM saved).
   - **Served swap cadence tuning:** `EXL3_MOE_CPU_SWAP_INTERVAL=512`–`1024` and `EXL3_MOE_CPU_SWAP_HYST=1.5` curb unnecessary mid-conversation swap thrashing under agent/loop workloads.
@@ -68,27 +69,29 @@ Adds opt-in runtime execution of frozen-base Looped Transformer Adapters (such a
 **Opt-in mode toggle:**
 
 ```bash
-# Enable Looped T=2 mode (64 effective layers)
+# Enable Looped T=2 mode (64 effective layers, 166.4 MiB adapter VRAM)
 export EXL3_LOOP_ADAPTER=/path/to/looped-adapter/ckpt_final.safetensors
 export EXL3_LOOP_PASSES=2
-export EXL3_LOOP_CD_OMEGA=0.0
+export EXL3_LOOP_CD_OMEGA=0.15   # recommended concise-reasoning extrapolation (0.0 disables)
+export EXL3_LOOP_FP32_MIXER=0    # FP16 mixer weights + FP32 epilogue (1 = FP32 weights)
 
 # Instant rollback to stock 48-layer engine (no weight changes needed)
 export EXL3_LOOP_PASSES=1   # or unset EXL3_LOOP_ADAPTER
 ```
 
-**Unit & GPU parity verification (`HIP_VISIBLE_DEVICES=0`, `tests/test_loop_adapter.py`):** **10/10 passed in 1.41 s** (exact workspace/mixer pre-folding math, pre-merged routers with `_split_perm`, packed MGEMM LoRAs, greenlet isolation, GPU Triton kernel parity, and real `ckpt_final.safetensors` verification via `EXL3_TEST_LOOP_CKPT`); `tests/test_routing_gemm_det.py`: **4/4 OK**.
+**Unit & GPU parity verification (`HIP_VISIBLE_DEVICES=0`, `tests/test_loop_adapter.py`):** **11/11 passed** (total suite with `tests/test_routing_gemm_det.py`: **14 passed, 1 skipped in 2.89 s** — exact workspace/mixer pre-folding math, FP16 GPU Triton mixer parity & storage deduplication via `test_gpu_fp16_mixer_parity_and_vram_dedup`, pre-merged routers with `_split_perm`, packed MGEMM LoRAs, greenlet isolation, and 17-step real `ckpt_final.safetensors` verification via `EXL3_TEST_LOOP_CKPT`).
 
 **Live A/B comparison on `Qwen3.8-Flash-Next` 3.05 bpw YaRN x2 (`:8098`, `max_batch_size: 5`, `temp=0.1`, alongside live traffic, `305 W` power cap):**
 
-| Mode (5-Slot Pool) | 128K Prompt (`126,934` tok) | 128K Output & Reasoning Reduction | 128K Decode (`MTP 2`) | Single-Slot Peak / Short Tool | VRAM Peak (Post-128K) |
+| Mode (5-Slot Pool) | Long Prompt Prefill | Recall & Output Reduction | Long-Ctx Decode | Single-Slot Peak / Short Tool | VRAM Idle / Post-Long-Ctx |
 |---|---|---|---|---|---|
-| **Stock `T=1`** (`48L`, `512K`, `mcs=362`) | `973.5 T/s` (`130.4 s`) | `1,061` tok (`3/3` pass) | `57.8 T/s` (`18.4 s`, `83.5%` MTP) | `58.1 T/s` (`1.69 s`) | `~25.2 / 25.75 GB` |
-| **Unoptimized `T=2`** (`64L`, `512K`, `mcs=382`) | `724.7 T/s` (`175.2 s`) | `305` tok (**-71%**, `3/3` pass) | `22.2 T/s` (`13.7 s`, `87.4%` MTP) | `35.0 T/s` peak / `30.4 T/s` tool | `~25.5 / 25.75 GB` (`99%`) |
-| **Optimized `T=2`** (`64L`, `262K`, `mcs=378`) | `764.9 T/s` (`165.9 s`) | `301` tok (**-72%**, `3/3` pass) | **`38.9 T/s` (+75% vs unopt, `7.74 s`)**, `85.8%` MTP | **`48.4 T/s`** peak / `37.7 T/s` tool | **`24.35 / 25.75 GB` (`94%`, `1.40 GB` free)** |
-| **Optimized `T=2` (Served)** (`64L`, `512K`, `mcs=378`) | `765.0 T/s` (`165.9 s`) | `373` tok (**-65%**, `3/3` pass) | `29.8 T/s` (`12.5 s`, `78%` MTP, concurrent jobs) | **`49.9 T/s`** peak / `25.5 T/s` tool (`2.98 s`) | **`24.92 / 25.75 GB` (`96%`, `835 MB` free)** |
+| **Stock `T=1`** (`48L`, `512K`, `mcs=362`, `MTP 2`) | `973.5 T/s` (`130.4 s`, `126.9K`) | `1,061` tok (`3/3` pass) | `57.8 T/s` (`18.4 s`, `83.5%` MTP) | `58.1 T/s` (`1.69 s`) | `~25.2 / 25.75 GB` peak |
+| **Unoptimized `T=2`** (`64L`, `512K`, `mcs=382`, `MTP 2`, `518 MiB`) | `724.7 T/s` (`175.2 s`, `126.9K`) | `305` tok (**-71%**, `3/3` pass) | `22.2 T/s` (`13.7 s`, `87.4%` MTP) | `35.0 T/s` peak / `30.4 T/s` tool | `~25.5 / 25.75 GB` peak (`99%`) |
+| **Optimized `T=2`** (`64L`, `262K`, `mcs=378`, `MTP 2`) | `764.9 T/s` (`165.9 s`, `126.9K`) | `301` tok (**-72%**, `3/3` pass) | `38.9 T/s` (`7.74 s`, `85.8%` MTP) | `48.4 T/s` peak / `37.7 T/s` tool | `24.35 / 25.75 GB` peak (`1.40 GB` free) |
+| **Optimized `T=2` v1** (`64L`, `512K`, `mcs=378`, `MTP 2`) | `765.0 T/s` (`165.9 s`, `126.9K`) | `373` tok (**-65%**, `3/3` pass) | `29.8 T/s` (`12.5 s`, `78%` MTP, concurrent) | `49.9 T/s` peak / `25.5 T/s` tool | `23.24 GB` / `24.92 GB` (`835 MB` free) |
+| **Optimized `T=2` v2 Served** (`64L`, `512K`, `mcs=376`, `MTP 3`, `omega=0.15`, `166.4 MiB`) | **`1,021.5 T/s`** (`99.2K` in `97.1 s`) | `196` tok (`3/3` pass; **`5/5` coding/tool**) | **`45.5 T/s`** (`101.4 s` wall, **`82%` MTP**) | **`52–67.5 T/s`** (`73%` MTP on `2,351`-tok req) | **`23.46 GB` idle (`2.29 GB` free)** / `25.24 GB` allocator peak (`487 MB` free) |
 
-*Notes:* At `T=2` (`64` effective layers vs `48`), prefill pays ~`+33%` layer count per token, while decoding outputs ~`65–72%` fewer thinking/filler tokens on structured long-context tasks with high MTP acceptance (`78–87%`), making total decode time faster than stock `T=1` on the 128K agentic check (`7.74–12.53 s` vs `18.35 s`). An unconstrained reasoning-heavy `algo_think` stress prompt (`180 s` client wall budget) streamed `10,563` thinking chars cleanly at 5-slot `512K` alongside concurrent requests without OOM or hang.
+*Notes:* At `T=2` (`64` effective layers vs `48`), prefill pays ~`+33%` layer count per token, while decoding outputs ~`65–72%` fewer thinking/filler tokens on structured long-context tasks. Adding **`EXL3_LOOP_FP32_MIXER=0`** + storage deduplication (`518.2 -> 166.4 MiB`), **`EXL3_LOOP_CD_OMEGA=0.15`**, and **`draft_num_tokens=3`** with `mcs=376` preserved **5/5 coding/tool accuracy** and **3/3 long-context recall** while cutting reasoning length by up to **`-57%`** vs `omega=0.0` (`interval_subtract`: `1,529` vs `3,571` tok; `bugfix_log_agg`: `977` vs `1,049` tok; `strict_tool_json`: `263` vs `293` tok) and pushing live single-slot decode up to **`52–67.5 T/s`**.
 
 ### Phase 2 Optimizations: Fused EXL3-WMMA Prefill, THP Hugepages, Water-Filling, Grouped Prefill & Async Swap (2026-12-01)
 
@@ -967,7 +970,7 @@ verification from ~45 ms to ~14 ms per round.
 | `EXL3_NGRAM_CACHE_MB`, `EXL3_NGRAM_THREADS` | 512, min(8, ncpu//4) | 64-shard 4-way RAM row cache in front of disk-streamed n-gram `pread`s and worker thread cap |
 | `EXL3_LOOP_ADAPTER` | unset | opt-in path to a Looped Transformer Adapter `.safetensors` (+ optional sibling `.json`) for `qwen4_exp` (`empty` = stock 48-layer model, zero overhead) |
 | `EXL3_LOOP_PASSES` | 2 (when adapter set) | number of core loop passes `T` (`2..8`; `1` runs the stock 48-layer forward without changing weights) |
-| `EXL3_LOOP_CD_OMEGA`, `EXL3_LOOP_FP32_LORA`, `EXL3_LOOP_TRITON` | 0.0, 0, 1 | optional LoopCD-Hidden extrapolation weight, FP32 per-pass LoRA toggle, and fused Triton workspace/mixer kernels |
+| `EXL3_LOOP_CD_OMEGA`, `EXL3_LOOP_FP32_LORA`, `EXL3_LOOP_FP32_MIXER`, `EXL3_LOOP_TRITON` | 0.0, 0, 0, 1 | optional LoopCD-Hidden extrapolation weight (`0.15` recommended served), FP32 per-pass LoRA, FP32 mixer weights (`0` = FP16 weights + FP32 epilogue, `~166 MiB`), and native-dtype Triton kernels |
 
 ## Tests and benchmarks (`rocm_tests/`)
 

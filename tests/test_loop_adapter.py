@@ -492,6 +492,7 @@ def test_gpu_triton_workspace_and_mixer_parity():
         coda_lora_layers = 1,
         lora_alpha = 8.0,
         fp32_lora_eval = False,
+        fp32_mixer = True,
         entry_rank = rank,
         mixer_rank = rank,
     )
@@ -514,6 +515,58 @@ def test_gpu_triton_workspace_and_mixer_parity():
     torch.testing.assert_close(mx0_gpu.cpu(), mx0_ref, atol = 1e-4, rtol = 1e-4)
 
 
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "CUDA/ROCm required for FP16 Triton mixer parity")
+def test_gpu_fp16_mixer_parity_and_vram_dedup():
+    free_b, _ = torch.cuda.mem_get_info(0)
+    if free_b < (256 << 20):
+        pytest.skip("Insufficient free VRAM for GPU FP16 Triton test")
+
+    hidden, hc, rank, T = 2560, 4, 32, 2
+    tensors = _build_synthetic_ckpt(hidden = hidden, hc_count = hc, rank = rank, core_len = 2, coda_len = 1)
+
+    cfg_ref = LoopAdapterConfig(
+        ckpt_path = "synthetic", num_passes = T, core_start = 0, core_end = 2,
+        coda_lora_layers = 1, lora_alpha = 8.0, fp32_lora_eval = False, fp32_mixer = True,
+        entry_rank = rank, mixer_rank = rank,
+    )
+    adapter_ref = LoopAdapter(cfg_ref, hidden_size = hidden, hc_count = hc, tensors = tensors)
+
+    cfg_fp16 = LoopAdapterConfig(
+        ckpt_path = "synthetic", num_passes = T, core_start = 0, core_end = 2,
+        coda_lora_layers = 1, lora_alpha = 8.0, fp32_lora_eval = False, fp32_mixer = False,
+        entry_rank = rank, mixer_rank = rank,
+    )
+    adapter_fp16 = LoopAdapter(cfg_fp16, hidden_size = hidden, hc_count = hc, tensors = tensors)
+
+    # Deduplication checks: mix_a_eff_t dropped from modules, _mix_a_view aliases mix_a_all, and a_cat aliases packed A
+    for pass_mixers, ma_all in zip(adapter_fp16.cross_pass_mixers, adapter_fp16.mix_a_all):
+        for mx in pass_mixers:
+            assert mx.mix_a_eff_t is None
+            assert mx._mix_a_view is not None
+            assert mx._mix_a_view.untyped_storage().data_ptr() == ma_all.untyped_storage().data_ptr()
+    ll0 = adapter_fp16.get_layer_loras(0, 1)
+    assert ll0["linear_attn.in_proj_qkv"][0].untyped_storage().data_ptr() == ll0["_gdn_qkvz_pack"][0].untyped_storage().data_ptr()
+
+    # Exact deduplicated bytes strictly smaller than FP32 adapter
+    assert adapter_fp16.vram_bytes() < adapter_ref.vram_bytes()
+
+    anchor_f16 = torch.randn(1, 5, hc, hidden, dtype = torch.float16)
+    m_prev_f16 = torch.randn(1, 5, hc, hidden, dtype = torch.float16)
+    out_ref, s_unit_ref = adapter_ref.apply_workspace_entry_with_unit(1, anchor_f16.float(), m_prev_f16.float())
+    h_all_ref = adapter_ref.prepare_pass_mixers(1, s_unit_ref)
+    mx0_ref = adapter_ref.apply_cross_pass_mixer_prepared(1, 0, out_ref, h_all_ref)
+
+    adapter_fp16.to("cuda:0")
+    out_gpu, s_unit_gpu = adapter_fp16.apply_workspace_entry_with_unit(1, anchor_f16.cuda(), m_prev_f16.cuda())
+    h_all_gpu = adapter_fp16.prepare_pass_mixers(1, s_unit_gpu)
+    mx0_gpu = adapter_fp16.apply_cross_pass_mixer_prepared(1, 0, out_gpu, h_all_gpu)
+    adapter_fp16.unload()
+
+    assert out_gpu.dtype == torch.float16 and mx0_gpu.dtype == torch.float16
+    torch.testing.assert_close(out_gpu.cpu().float(), out_ref, atol = 2e-3, rtol = 2e-3)
+    torch.testing.assert_close(mx0_gpu.cpu().float(), mx0_ref, atol = 2e-3, rtol = 2e-3)
+
+
 @pytest.mark.skipif(
     not os.environ.get("EXL3_TEST_LOOP_CKPT"),
     reason = "Set EXL3_TEST_LOOP_CKPT to verify against real ckpt_final.safetensors",
@@ -522,6 +575,7 @@ def test_real_checkpoint_loading_and_math(monkeypatch):
     ckpt = os.environ["EXL3_TEST_LOOP_CKPT"]
     monkeypatch.setenv("EXL3_LOOP_ADAPTER", ckpt)
     monkeypatch.setenv("EXL3_LOOP_PASSES", "2")
+    monkeypatch.delenv("EXL3_LOOP_FP32_MIXER", raising = False)
     cfg = SimpleNamespace(num_hidden_layers = 48, ple_layer_ids = [1], hidden_size = 2560, hc_mult = 4, rms_norm_eps = 1e-6)
     adapter = LoopAdapter.from_env(cfg)
     assert adapter is not None
@@ -529,6 +583,7 @@ def test_real_checkpoint_loading_and_math(monkeypatch):
     assert (16, 1) in adapter.layer_loras and (31, 1) in adapter.layer_loras
     assert (32, 0) in adapter.layer_loras and (39, 0) in adapter.layer_loras
     assert (16, 0) not in adapter.layer_loras
+    assert adapter.vram_bytes() < (150 << 20)
 
     # Qwen3.8-Flash-Next QSA vs GDN submodule geometry check
     l16 = adapter.layer_loras[(16, 1)]  # GDN
@@ -545,10 +600,23 @@ def test_real_checkpoint_loading_and_math(monkeypatch):
         if free_b > (512 << 20):
             dev = "cuda:0"
     adapter.to(dev)
-    anchor = torch.randn(1, 2, 4, 2560, dtype = torch.float32, device = dev)
-    m_prev = torch.randn(1, 2, 4, 2560, dtype = torch.float32, device = dev)
-    h = adapter.apply_workspace_entry(1, anchor, m_prev)
+    anchor = torch.randn(1, 2, 4, 2560, dtype = torch.float16, device = dev)
+    m_prev = torch.randn(1, 2, 4, 2560, dtype = torch.float16, device = dev)
+    h, s_unit = adapter.apply_workspace_entry_with_unit(1, anchor, m_prev)
+    h_all = adapter.prepare_pass_mixers(1, s_unit)
     for i in range(16):
-        h = adapter.apply_cross_pass_mixer(1, i, h, m_prev)
-    assert h.shape == anchor.shape and torch.isfinite(h).all()
+        h = adapter.apply_cross_pass_mixer_prepared(1, i, h, h_all)
+    assert h.shape == anchor.shape and h.dtype == torch.float16 and torch.isfinite(h).all()
+
+    if dev != "cpu":
+        # Verify FP16 GPU path matches FP32 mixer reference on FP16 residual stream across all 17 steps
+        monkeypatch.setenv("EXL3_LOOP_FP32_MIXER", "1")
+        adapter_ref = LoopAdapter.from_env(cfg)
+        h_ref, s_ref = adapter_ref.apply_workspace_entry_with_unit(1, anchor.cpu().float(), m_prev.cpu().float())
+        h_ref = h_ref.half().float()
+        ha_ref = adapter_ref.prepare_pass_mixers(1, s_ref)
+        for i in range(16):
+            h_ref = adapter_ref.apply_cross_pass_mixer_prepared(1, i, h_ref, ha_ref).half().float()
+        torch.testing.assert_close(h.cpu().float(), h_ref, atol = 2e-3, rtol = 2e-3)
+
     adapter.unload()
