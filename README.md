@@ -6,8 +6,11 @@ run a model much larger than the GPU, **Qwen3.8-Flash-Next** (125B MoE, 512 expe
 hashed n-gram embedding table), on one RX 7900 XTX (24 GB) with 60 GB of system RAM:
 
 - the hottest experts of every layer stay in VRAM, the rest run on the CPU (AVX-512 VNNI/VBMI kernel reading
-  EXL3 `mul1` weights straight from RAM), overlapped with the GPU's own experts;
-- the n-gram embedding table (33 GB at 3.05 bpw) stays on disk and is gathered per token from the page cache;
+  EXL3 `mul1` weights straight from RAM), overlapped with the GPU's own experts — with optional non-destructive
+  mixed-BPW cold CPU expert overlays (`EXL3_MOE_CPU_OVERLAY`, `K=3 -> K=2`, `-7.55 GB` RAM with mixed-K GPU streamed
+  prefill via `BatchReconLayer`);
+- the n-gram embedding table (33 GB at 3.05 bpw) stays on disk and is gathered per token from the page cache —
+  with an optional non-destructive `K=3` sidecar (`EXL3_NGRAM_FILE`, `19.84 GB`, `-12.80 GB / -39.2%` disk);
 - RDNA3 kernels for the MoE decode path, the gated-residual hyper-connections and the router.
 
 Everything from the dense port (Qwen3.8-27B, DFlash2/MTP drafting, RDNA3 EXL3 matmul, decode attention) is
@@ -53,7 +56,7 @@ and costs no expert slots.
 
 A Q4 cache for the MTP layer saves almost nothing (one attention layer) and did not help acceptance.
 
-### Tracks #1–#5: 7950X3D CPU MoE Pool Tuning, Eager ROCm Dispatch, Fused Triton LoopCD & Cache-Safe Adaptive Looping (2026-12-03)
+### Tracks #1–#6: 7950X3D Pool Tuning, Eager Dispatch, Adaptive Looping, Mixed-BPW Cold Experts & PLE Compression (2026-12-04)
 
 End-to-end engineering optimizations for `Qwen3.8-Flash-Next` (`T=2` Looped 64 effective layers, `512K Q8` QSA KV cache, `split=376`, `t=12`, `max_batch_size: 5`, `305 W` power cap):
 
@@ -71,9 +74,18 @@ End-to-end engineering optimizations for `Qwen3.8-Flash-Next` (`T=2` Looped 64 e
 - **Track #5 — Self-Distilled `T=2` MTP Alignment Study (`exllamav3/modules/mtp_adapter.py`, `tools/distill_mtp_t2.py`, `tests/test_mtp_adapter.py`):**
   - Implemented opt-in `MTPOutputAdapter` (`EXL3_MTP_ADAPTER`) and a standalone `T=2` self-distillation pipeline (`7,203` train / `1,596` held-out val samples). Across rank-256/64/32 SwiGLU, channel affine, and 4-param scalar temperature probes, none beat Epoch 0 base MTP (`val_kl=0.6006`, `81.77%` top-1, `88.0%` step-0, `82.29%` overlap, `best_ep=0`), proving the base MTP head is already calibrated to its single-layer capacity under `T=2`. Kept opt-in/off in production (`17/17` tests PASS).
 
-**Recommended Tracks #1–#4 Production Flags (on top of the base serving profile):**
+**Recommended Tracks #1–#6 Unified Production Stack (on top of `T=2` Looped + `512K Q8` `EXL3_KV_STREAM=1`, `305 W`):**
 
 ```bash
+# Compact KVStream + GPU-pinned & confidence-calibrated MTP
+export EXL3_KV_STREAM_COMPACT_STAGE=1
+export EXL3_KV_STREAM_SLOTS=5184
+export EXL3_MOE_CPU_SPLIT_SKIP_MTP=1
+export EXL3_MTP_BATCH_MIN=3
+export EXL3_MTP_BATCH_DRAFTS=1
+export EXL3_MTP_COUPLED_CONF=1
+
+# Track #2–#4: 7950X3D pool tuning, eager RDNA3 dispatch & cache-safe adaptive looping
 export EXL3_MOE_CPU_SMALL_WORKERS=8
 export EXL3_MOE_CPU_SMALL_NC=4
 export EXL3_MOE_CPU_PHASE_CAP=1
@@ -82,6 +94,11 @@ export EXL3_LOOP_CD_THINK_ONLY=1
 export EXL3_LOOP_ADAPTIVE_THINK=1
 export EXL3_LOOP_ADAPTIVE_POST_THINK=1
 export EXL3_LOOP_T1_SKIP_CODA=1
+
+# Track #6: non-destructive sidecars (generated via tools/requant_ngram.py & tools/requant_cold_experts.py;
+# unset either variable for instant lossless rollback to base weights)
+export EXL3_NGRAM_FILE=/path/to/ngram_k3.safetensors
+export EXL3_MOE_CPU_OVERLAY=/path/to/cold256-k2
 ```
 
 **Controlled Dev `:8198` Ledger (`Qwen3.8-Flash-Next` 3.05 bpw YaRN x2, `512K Q8`, `split=376`, `t=12`, `305 W`):**
@@ -99,8 +116,8 @@ export EXL3_LOOP_T1_SKIP_CODA=1
 
 - **Track #6 — Non-Destructive Mixed-BPW Cold CPU Experts & PLE Table Compression (`ngram_embedding.py`, `moe_cpu_host.py`, `moe_batch_recon.py`, `block_sparse_mlp_cpu.py`, `quantize.cu`, `quantize_tiles_kernel.cuh`, `tools/requant_ngram.py`, `tools/requant_cold_experts.py`, `tests/test_track6_mixed_bpw_ple.py`):**
   - **RDNA3 `K=2` LDS Fix & `gfx1100` `K>=3` Quantizer Enablement (`quantize.cu`, `quantize_tiles_kernel.cuh`):** Fixed `hipFuncSetAttribute` `invalid argument` at `K=2` on RDNA3 (`2 * 16384 * 2 + 704 = 66,240 B > 64 KiB` LDS) by spilling `K<=2` cost ping-pong buffers to global `temp_costs_ptr` under `#ifdef __HIP_PLATFORM_AMD__`, and enabled `quantize_tiles_use_optimized` for `major==11, K>=3` (`13.3 M weights/s` at `K=3`, `21.0 M weights/s` at `K=4`; **`1.87x–2.63x`** speedup).
-  - **Track #6A — Opt-In Compressed PLE Table Sidecar (`EXL3_NGRAM_FILE`):** Standalone trans-quantizer (`tools/requant_ngram.py`) converts `320,001,536`-row `K=5` (`32.64 GB`) PLE tables directly to **`K=3`** (`19.84 GB`, **`-12.80 GB / -39.2%`** disk, **`+64.5%`** 512 MB RAM cache row capacity, `rfn_vs_K5=0.12942`). Runtime `EXL3_NGRAM_FILE` override loads cleanly without touching base weights. Promoted to `:8098`: **`c1=72.13 tok/s`**, **`c4=105.28 tok/s`**, **`4K/32K/64K prefill=939.1 / 1,533.9 / 1,613.8 tok/s`**, **`64K needle=3/3`**, **`think_off=5/6`**, **`think_on=6/6` (`60.35 tok/s`)**.
-  - **Track #6B — Non-Destructive Mixed-BPW Cold CPU Expert Overlays & Mixed-K GPU Streamed Prefill (`EXL3_MOE_CPU_OVERLAY`, `moe_cpu_host.py`, `moe_batch_recon.py`):** Re-quantizes the coldest `256` experts/layer outside the top-`256` hot pool (`8.83%` avg picks, `12,288` experts) from `K=3 -> K=2` into atomic per-layer overlay safetensors (`15 GB`, `overall_rfn_vs_src=0.26086`, **`-7.55 GB`** DDR5 RAM). Initially (`t6-r3-combined`), restricting streamed prefill via `is_stream_compatible` dropped `64K` prefill to `385.7 tok/s` because `K=2` experts ran on CPU. Adding `MoeCpuHost.is_prefill_streamable`, per-K bucketing in `_submit_prefill_streamed`, and `BatchReconLayer.run_group(..., ks=...)` (`26 passed, 1 skipped` incl. GPU `K=2` swizzled parity) streams both `K=3` and `K=2` batches through `BatchReconLayer`: `t6-r3-combined-v2` recovers `64K` prefill to **`1,637.1–1,667.8 tok/s`** (**4.24x** vs v1), `32K` to **`1,594.9 tok/s`**, `4K` to **`945.1 tok/s`**, alongside **`c1=75.14 tok/s`**, **`c4=109.1 tok/s`**, **`think_on=6/6` (`65.46 tok/s`)**, **`think_off=4/6` (`97.31 tok/s`)**, **`load=130.1 s`**, **`17,657 MB` host RAM free**, `compact_stall=12,673`, `needle=3/3`, and **`21.697 GiB` VRAM**.
+  - **Track #6A — Opt-In Compressed PLE Table Sidecar (`EXL3_NGRAM_FILE`):** Standalone trans-quantizer (`tools/requant_ngram.py`) converts `320,001,536`-row `K=5` (`32.64 GB`) PLE tables directly to **`K=3`** (`19.84 GB`, **`-12.80 GB / -39.2%`** disk, **`+64.5%`** 512 MB RAM cache row capacity, `rfn_vs_K5=0.12942`). Runtime `EXL3_NGRAM_FILE` override loads cleanly without touching base weights. Standalone `t6-r2-ple-k3` measured **`c1=72.13 tok/s`**, **`c4=105.28 tok/s`**, **`4K/32K/64K prefill=939.1 / 1,533.9 / 1,613.8 tok/s`**, **`64K needle=3/3`**, **`think_off=5/6`**, **`think_on=6/6` (`60.35 tok/s`)**; remains a one-line toggle if higher `think_off` short-panel score (`5/6` vs `4/6`) is prioritized over host RAM headroom.
+  - **Track #6B — Non-Destructive Mixed-BPW Cold CPU Expert Overlays & Mixed-K GPU Streamed Prefill (`EXL3_MOE_CPU_OVERLAY`, `moe_cpu_host.py`, `moe_batch_recon.py`):** Re-quantizes the coldest `256` experts/layer outside the top-`256` hot pool (`8.83%` avg picks, `12,288` experts) from `K=3 -> K=2` into atomic per-layer overlay safetensors (`15 GB`, `overall_rfn_vs_src=0.26086`, **`-7.55 GB`** DDR5 RAM). Initially (`t6-r3-combined`), restricting streamed prefill via `is_stream_compatible` dropped `64K` prefill to `385.7 tok/s` because `K=2` experts ran on CPU. Adding `MoeCpuHost.is_prefill_streamable`, per-K bucketing in `_submit_prefill_streamed`, and `BatchReconLayer.run_group(..., ks=...)` (`26 passed, 1 skipped` incl. GPU `K=2` swizzled parity) streams both `K=3` and `K=2` batches through `BatchReconLayer`: **`t6-r3-combined-v2`** (now active on `:8098`) recovers `64K` prefill to **`1,637.1–1,667.8 tok/s`** (**4.24x** vs v1), `32K` to **`1,594.9 tok/s`**, `4K` to **`945.1 tok/s`**, alongside **`c1=75.14 tok/s`**, **`c4=109.1 tok/s`**, **`think_on=6/6` (`65.46 tok/s`)**, **`think_off=4/6` (`97.31 tok/s`)**, **`load=130.1 s`**, **`17,657 MB` host RAM free**, `compact_stall=12,673`, `needle=3/3`, and **`21.697 GiB` VRAM**.
 
 | Track #6 Run (Dev `:8198`) | Overlays Active | Load | Host RAM Avail | `c1` / `c4` Decode | Prefill `4K / 32K / 64K` | `64K` Decode (`needle`) | Think-OFF / Think-ON | Peak VRAM |
 |---|---|---:|---:|---|---|---|---:|---:|
@@ -1062,8 +1079,19 @@ verification from ~45 ms to ~14 ms per round.
 | `EXL3_LOOP_ADAPTER` | unset | opt-in path to a Looped Transformer Adapter `.safetensors` (+ optional sibling `.json`) for `qwen4_exp` (`empty` = stock 48-layer model, zero overhead) |
 | `EXL3_LOOP_PASSES` | 2 (when adapter set) | number of core loop passes `T` (`2..8`; `1` runs the stock 48-layer forward without changing weights) |
 | `EXL3_LOOP_CD_OMEGA`, `EXL3_LOOP_FP32_LORA`, `EXL3_LOOP_FP32_MIXER`, `EXL3_LOOP_TRITON` | 0.0, 0, 0, 1 | optional LoopCD-Hidden extrapolation weight (`0.15` recommended served), FP32 per-pass LoRA, FP32 mixer weights (`0` = FP16 weights + FP32 epilogue, `~166 MiB`), and native-dtype Triton kernels |
+| `EXL3_LOOP_ADAPTIVE_THINK`, `EXL3_LOOP_ADAPTIVE_POST_THINK`, `EXL3_LOOP_T1_SKIP_CODA` | 0 (1 in the served launcher) | cache-safe adaptive looping (`T=1` outside `<think>`, `T=2` inside `<think>`, uncached post-`</think>` pages, skip coda at `T=1`) |
+| `EXL3_LOOP_CD_THINK_ONLY`, `EXL3_LOOP_CD_DELTA_MIN`, `EXL3_LOOP_CD_DELTA_MAX` | 0 (1 in served), unset, unset | restrict `LoopCD-Hidden` extrapolation to `<think>` spans; optional relative update trust-region bounds |
+| `EXL3_KV_STREAM_COMPACT_STAGE`, `EXL3_KV_STREAM_STAGE_CAP_PAGES` | 1, 128 | on-demand compact staging buffer (`~34 MiB` vs `544 MiB`) + compact block-table remap for `EXL3_KV_STREAM=1` |
+| `EXL3_MOE_CPU_SPLIT_SKIP_MTP` | 0 (1 in the served launcher) | keep all `mtp.layers.0` experts GPU-resident instead of CPU-splitting the draft layer |
+| `EXL3_MTP_COUPLED_CONF`, `EXL3_MTP_CONF_TARGET`, `EXL3_MTP_CONF_BIN` | 0 (1 in served), 0.45, 0.25 | Gumbel-coupled confidence-calibrated speculative draft window cutoff for bs=1 decode |
+| `EXL3_MTP_NO_SYNC`, `EXL3_MTP_GRAPH`, `EXL3_MTP_ADAPTER` | 0, 0, unset | opt-in MTP wait/graph capture (`EXL3_MTP_GRAPH=1` captures `g_pre`/`g_post`) and optional `MTPOutputAdapter` checkpoint |
+| `EXL3_MOE_WATERFILL_LOOP`, `_LOOP_RANGE`, `_LOOP_WEIGHT`, `_ROWS` | 0, unset, unset, unset | opt-in loop-block weight multipliers (`compute_waterfill_splits`) conserving exact total GPU slot budget |
+| `EXL3_MOE_CPU_CORES`, `EXL3_MOE_CPU_SMALL_WORKERS`, `_SMALL_NC`, `_PHASE_CAP` | unset, 0 (8, 4, 1 in served) | pin CPU MoE worker core order and cap small decode batches to a single CCD (7950X3D V-Cache affinity) |
+| `EXL3_NGRAM_FILE` | unset | opt-in path to a trans-quantized PLE embedding `.safetensors` sidecar (e.g. `K=3` `19.84 GB` vs base `K=5` `32.64 GB`) |
+| `EXL3_MOE_CPU_OVERLAY` | unset | comma-separated paths/dirs of mixed-BPW cold CPU expert overlay `.safetensors` (with mixed-K GPU streamed prefill) |
+| `EXL3_BASIN_KV`, `EXL3_BASIN_KV_ALPHA`, `EXL3_BASIN_KV_BUDGET` | 0, 0.25, 4096 | opt-in BasinKV sparse Q8 INT8-block attention scoring + 1-hop co-fetch for non-QSA full-attention models |
 
-## Tests and benchmarks (`rocm_tests/`)
+## Tests and benchmarks (`rocm_tests/`, `tests/`, `tools/`)
 
 | Script | Purpose |
 |---|---|
@@ -1108,6 +1136,12 @@ verification from ~45 ms to ~14 ms per round.
 | `iqbench_data.py`, `iqbench.py <url> <name>` | capability benchmark through an OpenAI endpoint: MMLU-Pro, MATH-500 level 4-5, HumanEval (executed), thinking on, resumable |
 | `tests/test_loop_adapter.py` | Looped Transformer Adapter (`qwen4_exp`) unit & GPU Triton parity suite (pre-merged routers/GDN `ba`, packed LoRAs, greenlet isolation, optional real checkpoint check via `EXL3_TEST_LOOP_CKPT`) |
 | `tests/test_routing_gemm_det.py` | deterministic int8 Ozaki router GEMM invariance across batch sizes and repeated runs (run with `HIP_VISIBLE_DEVICES=0` on multi-GPU systems with iGPU) |
+| `tests/test_moe_waterfill_loop.py` | loop-weighted MoE water-filling budget conservation and concave row-scaling tests |
+| `tests/test_mtp_adapter.py` | `MTPOutputAdapter` opt-in off, zero-init identity, and safetensors round-trip tests |
+| `tests/test_basin_kv.py` | BasinKV sparse Q8 INT8 shrunk-box scoring and 1-hop successor co-fetch unit tests |
+| `tests/test_track6_mixed_bpw_ple.py` | `EXL3_NGRAM_FILE` override, mixed-K CPU kernel parity, host stream/swap guards, and GPU `BatchReconLayer(..., ks=(2,2,2))` parity tests |
+| `tests/hillclimb/bench_tabby.py`, `tests/hillclimb/ceiling_cpu_moe.py` | read-only TabbyAPI OpenAI benchmark harness (server `usage` counts + `rocm-smi` VRAM polling) and hybrid GPU/DDR5 roofline calculator |
+| `tools/requant_ngram.py`, `tools/requant_cold_experts.py`, `tools/distill_mtp_t2.py` | standalone Track #6 PLE (`K=5 -> K=3`) and cold MoE (`K=3 -> K=2`) sidecar trans-quantizers and `T=2` MTP self-distillation harness |
 
 Model paths default to `models/...` or `EXL3_MODEL_DIR` / `EXL3_DRAFT_DIR`. Greedy speculative decoding
 produces the same text as plain decoding for the DFlash2 path in these tests.
