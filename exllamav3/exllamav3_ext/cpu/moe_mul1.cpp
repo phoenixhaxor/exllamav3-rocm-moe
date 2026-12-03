@@ -1646,6 +1646,45 @@ inline std::vector<int> physical_core_order()
         else smt_siblings.push_back(cpu);
     }
     order.insert(order.end(), smt_siblings.begin(), smt_siblings.end());
+    if (const char* env = std::getenv("EXL3_MOE_CPU_CORES"))
+    {
+        if (*env)
+        {
+            std::vector<int> custom;
+            std::vector<uint8_t> used(static_cast<size_t>(std::max(1, ncpu)), 0);
+            const char* p = env;
+            while (*p)
+            {
+                while (*p == ',' || *p == ' ' || *p == '\t') ++p;
+                if (!*p) break;
+                char* end = nullptr;
+                long v = std::strtol(p, &end, 10);
+                if (end == p)
+                {
+                    while (*p && *p != ',') ++p;
+                    continue;
+                }
+                if (v >= 0 && v < ncpu && !used[v])
+                {
+                    used[v] = 1;
+                    custom.push_back(static_cast<int>(v));
+                }
+                p = end;
+            }
+            if (!custom.empty())
+            {
+                for (int c : order)
+                {
+                    if (c >= 0 && c < ncpu && !used[c])
+                    {
+                        used[c] = 1;
+                        custom.push_back(c);
+                    }
+                }
+                return custom;
+            }
+        }
+    }
     return order;
 }
 #else
@@ -1697,16 +1736,17 @@ inline bool pin_threads_enabled()
 
 struct Pool
 {
-    int spawned = 0;
     // One word per dispatch: generation in the high bits, participant count in the low 16. A
     // worker reads both in a single load, so a worker that was preempted between observing a
     // new generation and reading its participant count can never pair a stale generation with
-    // the next dispatch's count
-    std::atomic<uint64_t> dispatch{0};
-    uint64_t generation = 0;
-    std::atomic<uint64_t> done{0};
+    // the next dispatch's count. Kept on dedicated 64B cache lines to avoid false sharing
+    // between master's dispatch publish and workers' atomic done increments.
+    alignas(64) std::atomic<uint64_t> dispatch{0};
     std::atomic<PoolFn> fn{nullptr};
     void* ctx = nullptr;
+    alignas(64) std::atomic<uint64_t> done{0};
+    alignas(64) uint64_t generation = 0;
+    int spawned = 0;
     int num_workers = 1;
     static constexpr int DISPATCH_NW_BITS = 16;
     static int dispatch_nw(uint64_t d) { return (int) (d & ((1ull << DISPATCH_NW_BITS) - 1)); }
@@ -2536,7 +2576,16 @@ void exl3_moe_cpu_forward_raw(
         const char* e = getenv("EXL3_MOE_CPU_SMALL_WORKERS");
         return e ? atoi(e) : 0;
     }();
-    const int n_run = nc <= 2 ? small_cap : 0;
+    static const int small_nc = [](){
+        const char* e = getenv("EXL3_MOE_CPU_SMALL_NC");
+        return e ? std::max(1, atoi(e)) : 2;
+    }();
+    static const bool phase_cap = [](){
+        const char* e = getenv("EXL3_MOE_CPU_PHASE_CAP");
+        return e && *e && *e != '0';
+    }();
+    const int base_cap = (small_cap > 0 && nc <= small_nc) ? small_cap : 0;
+    const int eff_workers = (base_cap > 0 && base_cap < g_pool.num_workers) ? base_cap : g_pool.num_workers;
 
     // Per-phase wall time, reported every 512 jobs; enabled once at worker startup via
     // exl3_moe_cpu_set_prof (MoeCpuTuning.cpu_prof in moe_cpu_host.py, EXL3_MOE_CPU_PROF env)
@@ -2545,17 +2594,31 @@ void exl3_moe_cpu_forward_raw(
     static long prof_jobs = 0;
 
     const int last_phase = (nc == 1) ? 3 : 4;
+    const int gu_factor = layer->gates.empty() ? 1 : 2;
     for (int phase = 0; phase <= last_phase; ++phase) {
         ctx.phase = phase;
+        int p_req = base_cap;
+        if (phase_cap)
+        {
+            if (phase == 0)
+            {
+                const int tasks = nc * gu_factor;
+                if (tasks < eff_workers) p_req = std::max(1, tasks);
+            }
+            else if (phase == 2 && nc < eff_workers)
+            {
+                p_req = std::max(1, nc);
+            }
+        }
         if (prof)
         {
             const auto t0 = std::chrono::steady_clock::now();
-            g_pool.run(&forward_phase, &ctx, n_run);
+            g_pool.run(&forward_phase, &ctx, p_req);
             phase_us[phase] += std::chrono::duration<double, std::micro>(std::chrono::steady_clock::now() - t0).count();
         }
         else
         {
-            g_pool.run(&forward_phase, &ctx, n_run);
+            g_pool.run(&forward_phase, &ctx, p_req);
         }
     }
     if (prof && ++prof_jobs % 512 == 0)

@@ -10,7 +10,7 @@ from ..util import cuda_sync_active
 
 logger = logging.getLogger(__name__)
 from ..util.memory import malloc_trim, large_allocs_mmap
-from .pagetable import PageTable, is_content_hash
+from .pagetable import PageTable, is_content_hash, _T1_ROOT_HASH
 from .cpu_cache import CPUPageCache
 from .draft_confidence import DraftConfidenceCalibrator
 import os
@@ -22,6 +22,9 @@ _mtp_coupled = os.environ.get("EXL3_MTP_COUPLED", "1") != "0"
 _mtp_coupled_conf = os.environ.get("EXL3_MTP_COUPLED_CONF", "0") != "0"
 _mtp_conf_target = float(os.environ.get("EXL3_MTP_CONF_TARGET", "0.45"))
 _mtp_conf_bin = float(os.environ.get("EXL3_MTP_CONF_BIN", "0.25"))
+_mtp_no_sync = os.environ.get("EXL3_MTP_NO_SYNC", "0") != "0"
+_mtp_graph = os.environ.get("EXL3_MTP_GRAPH", "0") != "0"
+_mtp_prof = os.environ.get("EXL3_MTP_PROF", "0") != "0"
 # Stall watchdog: a single iterate() that runs longer than this many seconds dumps every thread's stack to stderr and
 # ends the process (a supervisor restarts it). A hung GPU <-> CPU-expert handoff otherwise leaves the server spinning
 # in a device synchronize forever while its health endpoint still reports healthy. 0 disables
@@ -205,6 +208,23 @@ class Generator:
         self.tokenizer = tokenizer
         cfg = self.model.config
         self.padded_vocab_size = ((cfg.vocab_size + 31) // 32) * 32
+
+        self._loop_adapter = getattr(model, "loop_adapter", None)
+        self._think_start_token_id: int | None = None
+        self._think_end_token_id: int | None = None
+        self._im_start_token_id: int | None = None
+        if self._loop_adapter is not None:
+            lcfg = self._loop_adapter.cfg
+            if lcfg.adaptive_think or lcfg.adaptive_post_think or lcfg.loop_cd_think_only:
+                self._think_start_token_id = self._resolve_special_token_id(
+                    "EXL3_LOOP_THINK_START_ID", "<think>"
+                )
+                self._think_end_token_id = self._resolve_special_token_id(
+                    "EXL3_LOOP_THINK_END_ID", "</think>"
+                )
+                self._im_start_token_id = self._resolve_special_token_id(
+                    None, "<|im_start|>"
+                )
 
         # Paging
         self.pagetable = PageTable(self, cache)
@@ -1011,14 +1031,40 @@ class Generator:
             batch_ids_cur = batch_ids.to(dev, non_blocking = True)
             block_index_cur = block_index.to(dev, non_blocking = True)
             seqlens_cur = cache_seqlens.to(dev, non_blocking = True)
+            seqlens_cpu_cur = cache_seqlens.clone() if _mtp_no_sync else None
             draft_ids_gpu = torch.empty((batch_size, window), dtype = batch_ids.dtype, device = dev)
         else:
             batch_ids_cur = batch_ids
             block_index_cur = block_index
             seqlens_cur = cache_seqlens
+            seqlens_cpu_cur = None
             draft_ids_gpu = None
 
+        t_mtp0 = time.perf_counter() if _mtp_prof else 0.0
+        last_conf_gpu = None
+        use_mtp_graph = _mtp_graph and hasattr(self.draft_model, "step_graphed")
+        steps_run = 0
+
+        mtp_ad = getattr(self.draft_model, "mtp_adapter", None)
+        mtp_ad_active = True
+        mtp_ad_row_scale = None
+        if mtp_ad is not None and mtp_ad.cfg.t2_only and self._loop_adapter is not None:
+            row_is_t2 = [
+                (seq.loop_passes or self._loop_adapter.cfg.num_passes) >= 2
+                for job in self.active_jobs if job.is_prefill_done()
+                for seq in job.sequences
+            ]
+            if not any(row_is_t2):
+                mtp_ad_active = False
+            elif not all(row_is_t2):
+                mtp_ad_row_scale = torch.tensor(
+                    [1.0 if flag else 0.0 for flag in row_is_t2],
+                    dtype = torch.float32,
+                    device = temp_hidden.device,
+                )
+
         for idx in range(window):
+            steps_run += 1
             params = {
                 "target_hidden": temp_hidden,
                 "attn_mode": "flash_attn",
@@ -1026,36 +1072,63 @@ class Generator:
                 "cache": self.draft_cache,
                 "cache_seqlens": seqlens_cur,
                 "pinned_staging": not gpu_draft_loop,
+                "mtp_step_idx": idx,
             }
+            if mtp_ad is not None:
+                params["mtp_adapter_active"] = mtp_ad_active
+                if mtp_ad_row_scale is not None:
+                    params["mtp_adapter_row_scale"] = mtp_ad_row_scale
+            if seqlens_cpu_cur is not None:
+                params["dev_cache"] = {
+                    (id(seqlens_cur), "cpu"): (seqlens_cur, seqlens_cpu_cur),
+                    (id(seqlens_cur), torch.device("cpu")): (seqlens_cur, seqlens_cpu_cur),
+                }
             if cal is not None:
                 params["export_draft_conf"] = True
             if couple is not None:
                 params["draft_sample"] = lambda logits, i = idx: couple.coupled_sample(logits, i)
-            batch_state = self.draft_model.forward(batch_ids_cur, params)
-            lm_head = self.model.modules[self.model.logit_layer_idx]
-            batch_state = lm_head.prepare_for_device(batch_state, params)
-            new_ids = self.draft_model.sample_from_state(batch_state, params)
+            graphed_res = self.draft_model.step_graphed(batch_ids_cur, params) if use_mtp_graph else None
+            if graphed_res is not None:
+                batch_state, new_ids = graphed_res
+            else:
+                batch_state = self.draft_model.forward(batch_ids_cur, params)
+                lm_head = self.model.modules[self.model.logit_layer_idx]
+                batch_state = lm_head.prepare_for_device(batch_state, params)
+                new_ids = self.draft_model.sample_from_state(batch_state, params)
+            draft_conf = params.get("draft_conf")
             if gpu_draft_loop:
                 draft_ids_gpu[:, idx:idx+1] = new_ids
                 batch_ids_cur = new_ids
                 seqlens_cur = seqlens_cur + 1
+                if seqlens_cpu_cur is not None:
+                    seqlens_cpu_cur = seqlens_cpu_cur + 1
             else:
-                batch_ids.copy_(new_ids)
-                self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(batch_ids)
+                coalesce_conf = _mtp_no_sync and cal is not None and draft_conf is not None and (idx + 1 < window)
+                batch_ids.copy_(new_ids, non_blocking = coalesce_conf)
                 cache_seqlens += 1
             temp_hidden = batch_state
-            draft_conf = params.get("draft_conf")
             if cal is not None and draft_conf is not None:
-                c = draft_conf.float().cpu()
-                conf_cols.append(c)
-                est = [cal.estimate(v) for v in c.view(-1).tolist()]
-                reach = est if reach is None else [r * e for r, e in zip(reach, est)]
-                if idx + 1 < window and max(reach) < cal.confidence:
-                    window = idx + 1
-                    break
+                if _mtp_no_sync and idx + 1 == window:
+                    last_conf_gpu = draft_conf.float()
+                    if not gpu_draft_loop:
+                        self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(batch_ids)
+                else:
+                    c = draft_conf.float().cpu()
+                    if not gpu_draft_loop:
+                        self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(batch_ids)
+                    conf_cols.append(c)
+                    est = [cal.estimate(v) for v in c.view(-1).tolist()]
+                    reach = est if reach is None else [r * e for r, e in zip(reach, est)]
+                    if idx + 1 < window and max(reach) < cal.confidence:
+                        window = idx + 1
+                        break
+            elif not gpu_draft_loop:
+                self.draft_ids_pinned[:batch_size, idx:idx+1].copy_(batch_ids)
 
         if gpu_draft_loop:
             self.draft_ids_pinned[:batch_size, :window].copy_(draft_ids_gpu[:, :window])
+        if last_conf_gpu is not None:
+            conf_cols.append(last_conf_gpu.cpu())
 
         if conf_cols and len(conf_cols) == window:
             self._draft_conf_round = {
@@ -1063,6 +1136,24 @@ class Generator:
                 "conf": torch.cat(conf_cols, dim = 1),
                 "window": window,
             }
+
+        if _mtp_prof:
+            dt_ms = (time.perf_counter() - t_mtp0) * 1000.0
+            recs = getattr(self, "_mtp_prof_recs", None)
+            if recs is None:
+                recs = self._mtp_prof_recs = []
+            recs.append((dt_ms, steps_run))
+            if len(recs) >= 128:
+                vals = sorted(d for d, _ in recs)
+                mean_ms = sum(vals) / len(vals)
+                mean_k = sum(s for _, s in recs) / len(recs)
+                print(
+                    f" -- mtp prof ({len(recs)} rounds, bsz={batch_size}): "
+                    f"med {vals[len(vals) // 2]:.2f} ms mean {mean_ms:.2f} ms p90 {vals[int(len(vals) * 0.9)]:.2f} ms | "
+                    f"avg_steps {mean_k:.2f}",
+                    flush = True,
+                )
+                self._mtp_prof_recs = []
 
         return self.draft_ids_pinned[:, :window]
 
@@ -1340,6 +1431,200 @@ class Generator:
             print(f" -- prefill group: {len(jobs)} jobs, "
                   f"{time.perf_counter() - t0:.2f} s", flush = True)
 
+    def _resolve_special_token_id(self, env_key: str | None, piece: str) -> int | None:
+        if env_key:
+            raw = os.environ.get(env_key, "").strip()
+            if raw:
+                try:
+                    return int(raw)
+                except ValueError:
+                    pass
+        tok = self.tokenizer
+        if tok is None:
+            return None
+        hf_tok = getattr(tok, "tokenizer", None)
+        if hf_tok is not None and hasattr(hf_tok, "token_to_id"):
+            tid = hf_tok.token_to_id(piece)
+            if tid is not None:
+                return int(tid)
+        if hasattr(tok, "encode"):
+            try:
+                ids = tok.encode(piece, encode_special_tokens = True)
+                if isinstance(ids, torch.Tensor) and ids.numel() == 1:
+                    return int(ids.item())
+            except Exception:
+                pass
+        return None
+
+    def _init_sequence_loop_state(self, seq, rq_loop_seq_state: tuple | None = None) -> None:
+        adapter = self._loop_adapter
+        if adapter is None:
+            return
+        if rq_loop_seq_state is not None:
+            (
+                seq.loop_passes,
+                seq.loop_root_hash,
+                seq.loop_t1_uncached,
+                seq.in_thinking,
+                seq.think_closed,
+            ) = rq_loop_seq_state
+            return
+
+        cfg = adapter.cfg
+        seq.loop_passes = cfg.num_passes
+        seq.loop_root_hash = None
+        seq.loop_t1_uncached = False
+        seq.in_thinking = False
+        seq.think_closed = False
+
+        ts_id = self._think_start_token_id
+        te_id = self._think_end_token_id
+        if ts_id is None and te_id is None:
+            return
+
+        ids = seq.sequence_ids.torch()[0]
+        turn_start = max(0, ids.shape[0] - 32)
+        if self._im_start_token_id is not None and ids.shape[0] > 0:
+            im_pos = torch.nonzero(ids == self._im_start_token_id, as_tuple = False)
+            if im_pos.numel() > 0:
+                turn_start = int(im_pos[-1].item())
+        tail = ids[turn_start:].tolist()
+
+        pos_s = -1
+        pos_e = -1
+        for idx_t, tid in enumerate(tail):
+            if ts_id is not None and tid == ts_id:
+                pos_s = idx_t
+            elif te_id is not None and tid == te_id:
+                pos_e = idx_t
+
+        if pos_s >= 0 and (pos_e < 0 or pos_s > pos_e):
+            seq.in_thinking = True
+            seq.think_closed = False
+            seq.loop_passes = cfg.num_passes
+        elif pos_e >= 0 and pos_s >= 0 and pos_e > pos_s:
+            seq.in_thinking = False
+            seq.think_closed = True
+            if cfg.adaptive_think:
+                seq.loop_passes = 1
+                seq.loop_root_hash = _T1_ROOT_HASH
+
+    def _on_seq_token(self, seq, token_id: int) -> None:
+        adapter = self._loop_adapter
+        if adapter is None:
+            return
+        ts_id = self._think_start_token_id
+        te_id = self._think_end_token_id
+        if ts_id is not None and token_id == ts_id:
+            seq.in_thinking = True
+        elif te_id is not None and token_id == te_id:
+            seq.in_thinking = False
+            seq.think_closed = True
+            if adapter.cfg.adaptive_post_think and seq.loop_passes != 1:
+                seq.loop_passes = 1
+                seq.loop_t1_uncached = True
+
+    def _forward_adaptive_loop(self, batch_ids, params, batch_jobs):
+        adapter = self._loop_adapter
+        cfg = adapter.cfg
+        row_passes: list[int] = []
+        row_think: list[bool] = []
+        for job in batch_jobs:
+            for seq in job.sequences:
+                row_passes.append(seq.loop_passes or cfg.num_passes)
+                row_think.append(bool(seq.in_thinking))
+
+        if len(set(row_passes)) == 1:
+            p_val = row_passes[0]
+            params["loop_passes"] = p_val
+            if cfg.loop_cd_think_only and p_val > 1:
+                if not any(row_think):
+                    params["loop_cd_active"] = False
+                elif all(row_think):
+                    params["loop_cd_active"] = True
+                else:
+                    params["loop_cd_active"] = True
+                    params["loop_cd_row_scale"] = torch.tensor(
+                        [1.0 if t else 0.0 for t in row_think],
+                        dtype = torch.float32,
+                        device = adapter.device,
+                    )
+            if (
+                _mb_overlap != "0" and batch_ids.shape[0] >= _mb_overlap_min and
+                len(batch_jobs) == batch_ids.shape[0] and
+                not params.get("indexed_embeddings") and not self.model.loaded_tp
+            ):
+                return self._forward_micro_batches(batch_ids, params)
+            return self.model.forward(input_ids = batch_ids, params = params)
+
+        bsz = batch_ids.shape[0]
+        batch_states = params.get("recurrent_states")
+        if batch_states is not None and len(batch_states) != bsz:
+            return self.model.forward(input_ids = batch_ids, params = params)
+
+        groups: dict[int, list[int]] = {}
+        for idx_r, pv in enumerate(row_passes):
+            groups.setdefault(pv, []).append(idx_r)
+
+        out_logits = None
+        out_states = None
+        for pv in sorted(groups.keys()):
+            sub_idx = groups[pv]
+            idx_dev = torch.tensor(sub_idx, dtype = torch.long)
+            p = dict(params)
+            p.pop("pinned_staging", None)
+            p.pop("export_states", None)
+            p["loop_passes"] = pv
+            p["block_table"] = params["block_table"][idx_dev]
+            p["cache_seqlens"] = params["cache_seqlens"][idx_dev]
+            if params.get("positions") is not None:
+                p["positions"] = params["positions"][idx_dev]
+            if batch_states is not None:
+                p["recurrent_states"] = [batch_states[i] for i in sub_idx]
+            if cfg.loop_cd_think_only and pv > 1:
+                sub_think = [row_think[i] for i in sub_idx]
+                if not any(sub_think):
+                    p["loop_cd_active"] = False
+                elif all(sub_think):
+                    p["loop_cd_active"] = True
+                else:
+                    p["loop_cd_active"] = True
+                    p["loop_cd_row_scale"] = torch.tensor(
+                        [1.0 if t else 0.0 for t in sub_think],
+                        dtype = torch.float32,
+                        device = adapter.device,
+                    )
+            sub_logits = self.model.forward(
+                input_ids = batch_ids[idx_dev],
+                params = p,
+            )
+            if out_logits is None:
+                out_logits = torch.empty(
+                    (bsz, sub_logits.shape[1], sub_logits.shape[2]),
+                    dtype = sub_logits.dtype,
+                    device = sub_logits.device,
+                )
+            idx_out = idx_dev.to(device = sub_logits.device)
+            out_logits[idx_out] = sub_logits
+
+            sub_exp = p.get("export_states")
+            if sub_exp is not None:
+                if out_states is None:
+                    out_states = [
+                        torch.empty(
+                            (bsz, st.shape[1], st.shape[2]),
+                            dtype = st.dtype,
+                            device = st.device,
+                        )
+                        for st in sub_exp
+                    ]
+                for s_i, st in enumerate(sub_exp):
+                    out_states[s_i][idx_out.to(device = st.device)] = st
+
+        if out_states is not None:
+            params["export_states"] = out_states
+        return out_logits
+
     def _forward_micro_batches(self, batch_ids, params):
         """
         Decode forward of one-sequence jobs as two micro-batches (rows split in half) through
@@ -1360,6 +1645,8 @@ class Generator:
                 p["positions"] = params["positions"][r0:r1]
             if params.get("recurrent_states") is not None:
                 p["recurrent_states"] = params["recurrent_states"][r0:r1]
+            if params.get("loop_cd_row_scale") is not None:
+                p["loop_cd_row_scale"] = params["loop_cd_row_scale"][r0:r1]
             batches.append((batch_ids[r0:r1], p))
         outs = self.model.forward_overlap(batches, interleave = _mb_overlap != "seq")
         states = [p.get("export_states") for _, p in batches]
@@ -1480,6 +1767,14 @@ class Generator:
         if self.draft_model:
             params.update(self.draft_model.draft_verifier_params)
         if (
+            self._loop_adapter is not None and (
+                self._loop_adapter.cfg.adaptive_think or
+                self._loop_adapter.cfg.adaptive_post_think or
+                self._loop_adapter.cfg.loop_cd_think_only
+            )
+        ):
+            batch_logits = self._forward_adaptive_loop(batch_ids, params, batch_jobs)
+        elif (
             _mb_overlap != "0" and batch_size >= _mb_overlap_min and len(batch_jobs) == batch_size and
             not active_embeddings and not self.model.loaded_tp
         ):

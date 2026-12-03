@@ -15,8 +15,40 @@ _async_swap_batch = max(1, int(os.environ.get("EXL3_MOE_ASYNC_SWAP_BATCH", 12)))
 # wait+readback, reported as stream-time percentiles every ~2048 brackets. The collect
 # bracket is the true exposed stall: it runs after the GPU's own expert work, so any time
 # there is worker lateness the GPU could not hide.
-_split_prof = bool(os.environ.get("EXL3_SPLIT_PROF"))
+def _parse_split_prof_level() -> int:
+    raw = os.environ.get("EXL3_SPLIT_PROF", "").strip().lower()
+    if not raw or raw in ("0", "false", "no", "off"):
+        return 0
+    try:
+        return max(0, int(raw))
+    except ValueError:
+        return 1
+
+_split_prof = _parse_split_prof_level()
 _sprof = {"issue": [], "wait": []}
+
+def _sprof_bucket_summary(per_layer: dict[int, list]) -> str:
+    if not per_layer:
+        return ""
+    cs, ce = 16, 32
+    rng_raw = os.environ.get("EXL3_MOE_WATERFILL_LOOP_RANGE", "").strip()
+    if ":" in rng_raw:
+        parts = rng_raw.split(":", 1)
+        try:
+            cs, ce = int(parts[0]), int(parts[1])
+        except ValueError:
+            pass
+    buckets = [(f"L0-{cs - 1}", 0, cs), (f"L{cs}-{ce - 1}(loop)", cs, ce), (f"L{ce}+", ce, 1 << 30)]
+    out = []
+    for label, lo, hi in buckets:
+        tot_s, tot_n = 0.0, 0
+        for l, (s, n) in per_layer.items():
+            if lo <= l < hi:
+                tot_s += s
+                tot_n += n
+        if tot_n:
+            out.append(f"{label}:{tot_s / tot_n:.3f}")
+    return " ".join(out)
 
 def _sprof_wrap(kind, layer, fn):
     ev0 = torch.cuda.Event(enable_timing = True)
@@ -27,6 +59,7 @@ def _sprof_wrap(kind, layer, fn):
     recs = _sprof[kind]
     recs.append((layer, ev0, ev1))
     if kind == "wait" and len(recs) >= 2048:
+        top_n = 8 if _split_prof >= 2 else 4
         for k, rs in _sprof.items():
             ts = [(l, a.elapsed_time(b)) for l, a, b in rs if b.query()]
             if not ts:
@@ -36,10 +69,15 @@ def _sprof_wrap(kind, layer, fn):
             for l, t in ts:
                 s = per_layer.setdefault(l, [0.0, 0])
                 s[0] += t; s[1] += 1
-            worst = sorted(per_layer.items(), key = lambda kv: -kv[1][0] / kv[1][1])[:4]
+            worst = sorted(per_layer.items(), key = lambda kv: -kv[1][0] / kv[1][1])[:top_n]
+            extra = ""
+            if _split_prof >= 2 and k == "wait":
+                bsum = _sprof_bucket_summary(per_layer)
+                if bsum:
+                    extra = f" | buckets {bsum}"
             print(f" -- split prof [{k}] ({len(vals)} brackets, stream ms): "
                   f"med {vals[len(vals) // 2]:.3f} p90 {vals[int(len(vals) * 0.9)]:.3f} "
-                  f"max {vals[-1]:.3f} | worst layers "
+                  f"max {vals[-1]:.3f}{extra} | worst layers "
                   + " ".join(f"L{l}:{s / n:.3f}" for l, (s, n) in worst), flush = True)
             _sprof[k] = []
     return r
@@ -459,17 +497,86 @@ def _learn_placement(reg):
         pass
 
 
+def _parse_layer_index(key: str) -> int | None:
+    m = re.search(r"\.layers\.(\d+)\.", key)
+    if m:
+        return int(m.group(1))
+    ms = re.findall(r"\.(\d+)\.", key)
+    return int(ms[-1]) if ms else None
+
+
+def _resolve_waterfill_loop_weights(valid_keys: list[str]) -> tuple[dict[str, float] | None, str]:
+    """Opt-in loop-block priority weights for MoE water-filling (EXL3_MOE_WATERFILL_LOOP=1)."""
+    flag = os.environ.get("EXL3_MOE_WATERFILL_LOOP", "0").strip().lower()
+    if flag in ("", "0", "false", "no", "off"):
+        return None, ""
+
+    core_start: int | None = None
+    core_end: int | None = None
+
+    rng_raw = os.environ.get("EXL3_MOE_WATERFILL_LOOP_RANGE", "").strip()
+    if ":" in rng_raw:
+        s_part, e_part = rng_raw.split(":", 1)
+        try:
+            core_start, core_end = int(s_part), int(e_part)
+        except ValueError:
+            core_start = core_end = None
+
+    if core_start is None or core_end is None:
+        ckpt = os.environ.get("EXL3_LOOP_ADAPTER", "").strip()
+        if ckpt:
+            meta_path = os.path.splitext(ckpt)[0] + ".json"
+            if os.path.exists(meta_path):
+                import json
+                try:
+                    with open(meta_path, "r", encoding = "utf-8") as f:
+                        lc = json.load(f).get("loop_config", {})
+                    if "core_start" in lc and "core_end" in lc:
+                        core_start = int(lc["core_start"])
+                        core_end = int(lc["core_end"])
+                except (OSError, ValueError, TypeError):
+                    core_start = core_end = None
+
+    if core_start is None or core_end is None or core_end <= core_start:
+        return None, ""
+
+    w_raw = os.environ.get("EXL3_MOE_WATERFILL_LOOP_WEIGHT", "").strip()
+    if not w_raw:
+        w_raw = os.environ.get("EXL3_LOOP_PASSES", "2").strip() or "2"
+    try:
+        loop_weight = float(w_raw)
+    except ValueError:
+        return None, ""
+    if loop_weight <= 1.0:
+        return None, ""
+
+    weights: dict[str, float] = {}
+    has_loop = False
+    for k in valid_keys:
+        idx = _parse_layer_index(k)
+        in_loop = idx is not None and core_start <= idx < core_end
+        weights[k] = loop_weight if in_loop else 1.0
+        has_loop = has_loop or in_loop
+
+    if not has_loop:
+        return None, ""
+    return weights, f"loop=[{core_start}..{core_end})x{loop_weight:g}"
+
+
 def compute_waterfill_splits(
     group_stats: dict[str, list],
     base_split_k: int,
     num_experts: int,
     min_frac: float = 0.5,
     max_frac: float = 1.5,
+    layer_weights: dict[str, float] | None = None,
+    batch_rows: float = 1.0,
 ) -> tuple[dict[str, int], dict]:
     """
     Globally optimal non-uniform GPU/CPU expert split allocation across a layer group
     for fixed total VRAM budget L * (num_experts - base_split_k).
-    Returns (per_layer_cpu_split, summary_info).
+    Optionally weights layers (e.g. T=2 looped blocks) and models multi-row batch union
+    benefit (batch_rows > 1.0). Returns (per_layer_cpu_split, summary_info).
     """
     valid_keys = [k for k, v in sorted(group_stats.items()) if isinstance(v, list) and len(v) == num_experts and sum(v) > 0]
     L = len(valid_keys)
@@ -481,36 +588,54 @@ def compute_waterfill_splits(
     g_min = min(G, max(16, int(round(G * min_frac))))
     g_max = max(G, min(num_experts - 16, int(round(G * max_frac))))
 
+    weights = [
+        max(1e-6, float(layer_weights.get(k, 1.0))) if layer_weights else 1.0
+        for k in valid_keys
+    ]
+    tot_w = sum(weights)
+    rows_exp = max(1.0, float(batch_rows))
+
     probs = []
     unif_hit = 0.0
-    for k in valid_keys:
+    for li, k in enumerate(valid_keys):
         v = sorted(group_stats[k], reverse = True)
         s = float(sum(v))
         p = [float(x) / s for x in v]
         probs.append(p)
-        unif_hit += sum(p[:G])
+        unif_hit += weights[li] * sum(p[:G])
 
     alloc = [g_min] * L
     rem = total_G - L * g_min
     cands = []
     for li, p in enumerate(probs):
+        w = weights[li]
         for r in range(g_min, g_max):
-            cands.append((p[r], li))
+            marginal = p[r] if rows_exp <= 1.0 else (1.0 - (1.0 - p[r]) ** rows_exp)
+            cands.append((w * marginal, li))
     cands.sort(reverse = True)
     for _, li in cands[:rem]:
         alloc[li] += 1
     assert sum(alloc) == total_G
 
-    wf_hit = sum(sum(probs[li][:alloc[li]]) for li in range(L))
+    wf_hit = sum(weights[li] * sum(probs[li][:alloc[li]]) for li in range(L))
     split_map = {k: num_experts - alloc[li] for li, k in enumerate(valid_keys)}
+    weighted = any(abs(w - 1.0) > 1e-6 for w in weights)
     info = {
         "layers": L,
         "total_g": total_G,
         "g_min": min(alloc),
         "g_max": max(alloc),
-        "unif_hit": unif_hit / L,
-        "wf_hit": wf_hit / L,
+        "unif_hit": unif_hit / tot_w,
+        "wf_hit": wf_hit / tot_w,
+        "weighted": weighted,
     }
+    if weighted:
+        hi_slots = [alloc[li] for li in range(L) if weights[li] > 1.0 + 1e-6]
+        lo_slots = [alloc[li] for li in range(L) if weights[li] <= 1.0 + 1e-6]
+        if hi_slots:
+            info["loop_avg_g"] = sum(hi_slots) / len(hi_slots)
+        if lo_slots:
+            info["other_avg_g"] = sum(lo_slots) / len(lo_slots)
     return split_map, info
 
 
@@ -600,7 +725,9 @@ class BlockSparseMLP_CPU:
         if cache is None:
             cache = {}
             ip._moe_waterfill_cache = cache
-        ckey = (stats_path, base_split_k, self.num_experts, group_pat)
+        group_stats_keys_hint = os.environ.get("EXL3_MOE_WATERFILL_LOOP", "0")
+        batch_rows = float(os.environ.get("EXL3_MOE_WATERFILL_ROWS", "1.0"))
+        ckey = (stats_path, base_split_k, self.num_experts, group_pat, group_stats_keys_hint, batch_rows)
         split_map = cache.get(ckey)
         if split_map is None:
             import json
@@ -616,17 +743,30 @@ class BlockSparseMLP_CPU:
                 k: v for k, v in all_stats.items()
                 if re.sub(r"\.\d+\.", ".*.", k) == group_pat
             }
-            min_frac = float(os.environ.get("EXL3_MOE_WATERFILL_MIN_FRAC", 0.5))
-            max_frac = float(os.environ.get("EXL3_MOE_WATERFILL_MAX_FRAC", 1.5))
+            layer_weights, loop_tag = _resolve_waterfill_loop_weights(list(group_stats.keys()))
+            default_min = 0.35 if layer_weights is not None else 0.5
+            default_max = 2.0 if layer_weights is not None else 1.5
+            min_frac = float(os.environ.get("EXL3_MOE_WATERFILL_MIN_FRAC", default_min))
+            max_frac = float(os.environ.get("EXL3_MOE_WATERFILL_MAX_FRAC", default_max))
             split_map, info = compute_waterfill_splits(
-                group_stats, base_split_k, self.num_experts, min_frac, max_frac)
+                group_stats, base_split_k, self.num_experts, min_frac, max_frac,
+                layer_weights = layer_weights, batch_rows = batch_rows,
+            )
             cache[ckey] = split_map
             if info:
                 unif_miss = 1.0 - info["unif_hit"]
                 wf_miss = 1.0 - info["wf_hit"]
                 red = (1.0 - wf_miss / unif_miss) * 100.0 if unif_miss > 1e-9 else 0.0
+                extra = ""
+                if loop_tag:
+                    extra += f" [{loop_tag}"
+                    if "loop_avg_g" in info and "other_avg_g" in info:
+                        extra += f", avg {info['loop_avg_g']:.1f} vs {info['other_avg_g']:.1f}"
+                    extra += "]"
+                if batch_rows > 1.0:
+                    extra += f" [rows={batch_rows:g}]"
                 print(
-                    f" -- MoE water-filling ({group_pat}): {info['layers']} layers, "
+                    f" -- MoE water-filling ({group_pat}){extra}: {info['layers']} layers, "
                     f"GPU slots [{info['g_min']}..{info['g_max']}] (sum={info['total_g']}), "
                     f"est. GPU hit {info['unif_hit']*100:.2f}% -> {info['wf_hit']*100:.2f}% "
                     f"(-{red:.1f}% CPU picks)"

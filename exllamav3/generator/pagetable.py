@@ -46,6 +46,8 @@ def is_content_hash(h: bytes) -> bool:
     # hash matches that pattern with vanishing probability
     return h[:8] != bytes(8)
 
+_T1_ROOT_HASH = b"EXL3LPT1\x00\x00\x00\x00\x00\x00\x01\x00"
+
 
 @dataclass
 class CachePage:
@@ -232,6 +234,13 @@ class Sequence:
         # the prev_hidden shift in update_kv_from_target. None until first prefill chunk runs.
         self.mtp_carry_hidden = None
 
+        # Per-sequence adaptive Looped Transformer state (None/2 = full loop, 1 = fast T=1)
+        self.loop_passes: int | None = None
+        self.loop_root_hash: bytes | None = None
+        self.loop_t1_uncached: bool = False
+        self.in_thinking: bool = False
+        self.think_closed: bool = False
+
 
     def prepare(self, has_prefix_token: bool, max_new_tokens: int):
         self.page_hashes = []
@@ -242,7 +251,7 @@ class Sequence:
         context_pages = (len(self.sequence_ids) - 1) // PAGE_SIZE
         total_pages = (max_len + PAGE_SIZE - 1) // PAGE_SIZE
 
-        r_hash = None
+        r_hash = self.loop_root_hash
         for i in range(context_pages):
             # TODO: profile/optimize hash function
             page_ids = self.sequence_ids.torch_slice(i * PAGE_SIZE, (i + 1) * PAGE_SIZE)

@@ -1094,26 +1094,30 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
             z = y
 
         if self.routing_gate is not None:
-            loop_rcfg = self._loop_routing_cfgs.get(params.get("layer_instance", 0)) if self._loop_routing_cfgs else None
-            if loop_rcfg is not None:
-                selected_experts, routing_weights = self.routing_fn(bsz, loop_rcfg, z, params)
+            base_rcfg = getattr(self, "_loop_base_routing_cfg", None)
+            if params.get("loop_skip_coda") and base_rcfg is not None:
+                selected_experts, routing_weights = self.routing_fn(bsz, base_rcfg, z, params)
             else:
-                gate_lora = ll.get("mlp.gate") if ll else None
-                if gate_lora is not None and self.router_type == "std":
-                    split_perm_t = None
-                    if self.cpu_split_first is not None and self._split_perm is not None:
-                        split_perm_t = getattr(self, "_loop_split_perm_t", None)
-                        if split_perm_t is None or split_perm_t.device != y.device:
-                            split_perm_t = torch.tensor(self._split_perm, dtype = torch.long, device = y.device)
-                            self._loop_split_perm_t = split_perm_t
-                    selected_experts, routing_weights = routing_std_with_lora(
-                        bsz, self.routing_cfg, z,
-                        gate_lora[0], gate_lora[1], gate_lora[2],
-                        split_perm_t = split_perm_t,
-                        params = params,
-                    )
+                loop_rcfg = self._loop_routing_cfgs.get(params.get("layer_instance", 0)) if self._loop_routing_cfgs else None
+                if loop_rcfg is not None:
+                    selected_experts, routing_weights = self.routing_fn(bsz, loop_rcfg, z, params)
                 else:
-                    selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
+                    gate_lora = ll.get("mlp.gate") if ll else None
+                    if gate_lora is not None and self.router_type == "std":
+                        split_perm_t = None
+                        if self.cpu_split_first is not None and self._split_perm is not None:
+                            split_perm_t = getattr(self, "_loop_split_perm_t", None)
+                            if split_perm_t is None or split_perm_t.device != y.device:
+                                split_perm_t = torch.tensor(self._split_perm, dtype = torch.long, device = y.device)
+                                self._loop_split_perm_t = split_perm_t
+                        selected_experts, routing_weights = routing_std_with_lora(
+                            bsz, self.routing_cfg, z,
+                            gate_lora[0], gate_lora[1], gate_lora[2],
+                            split_perm_t = split_perm_t,
+                            params = params,
+                        )
+                    else:
+                        selected_experts, routing_weights = self.routing_fn(bsz, self.routing_cfg, z, params)
         elif bsz == 1:
             # Stable broadcast targets rather than per-call allocations
             if self.bcast_sel_bsz1 is None:

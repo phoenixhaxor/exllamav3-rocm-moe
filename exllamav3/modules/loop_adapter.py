@@ -218,6 +218,151 @@ def _triton_scale_add(
     return out
 
 
+def _triton_loop_cd_hidden(
+    m_cur: torch.Tensor,
+    m_ref: torch.Tensor,
+    omega: float,
+    *,
+    rms_match: bool = True,
+    outlier_rms_thresh: float = 8.0,
+    delta_min: float = 0.0,
+    delta_max: float = 0.0,
+    row_omega_scale: torch.Tensor | None = None,
+    eps: float = 1e-6,
+) -> torch.Tensor | None:
+    """Fused single-launch Triton kernel for ratio-preserving & trust-region LoopCD-Hidden."""
+    tr = _get_triton()
+    if tr is None or not m_cur.is_cuda:
+        return None
+
+    orig_shape = m_cur.shape
+    seq_len = 1 if len(orig_shape) == 2 else int(orig_shape[1])
+    if len(orig_shape) == 4:
+        m_2d = m_cur.reshape(orig_shape[0] * orig_shape[1], orig_shape[2] * orig_shape[3])
+        r_2d = m_ref.reshape(orig_shape[0] * orig_shape[1], orig_shape[2] * orig_shape[3])
+    else:
+        D_last = orig_shape[-1]
+        m_2d = m_cur.reshape(-1, D_last)
+        r_2d = m_ref.reshape(-1, D_last)
+    if not m_2d.is_contiguous():
+        m_2d = m_2d.contiguous()
+    if not r_2d.is_contiguous():
+        r_2d = r_2d.contiguous()
+
+    R, D = m_2d.shape
+    out = torch.empty_like(m_2d)
+    triton, tl = tr
+    if "loop_cd_hidden" not in _triton_kernels:
+        @triton.jit
+        def _k_loop_cd_hidden(
+            m_ptr, r_ptr, out_ptr, rs_ptr,
+            omega_f, delta_min_f, delta_max_f, out_thresh_f, eps_f,
+            seq_len_i,
+            D: tl.constexpr,
+            RMS_MATCH: tl.constexpr,
+            USE_OUTLIER: tl.constexpr,
+            HAS_ROW_SCALE: tl.constexpr,
+            BLOCK: tl.constexpr,
+        ):
+            r = tl.program_id(0)
+            row_off = r * D
+
+            w_row = omega_f
+            if HAS_ROW_SCALE:
+                w_row = omega_f * tl.load(rs_ptr + (r // seq_len_i)).to(tl.float32)
+                if w_row == 0.0:
+                    for off in range(0, D, BLOCK):
+                        cols = off + tl.arange(0, BLOCK)
+                        m = cols < D
+                        mv = tl.load(m_ptr + row_off + cols, mask = m, other = 0.0)
+                        tl.store(out_ptr + row_off + cols, mv.to(out_ptr.dtype.element_ty), mask = m)
+                    return
+
+            if USE_OUTLIER:
+                sum_m2 = tl.zeros((BLOCK,), dtype = tl.float32)
+                for off in range(0, D, BLOCK):
+                    cols = off + tl.arange(0, BLOCK)
+                    mask = cols < D
+                    mv = tl.load(m_ptr + row_off + cols, mask = mask, other = 0.0).to(tl.float32)
+                    sum_m2 += mv * mv
+                rms = tl.sqrt(tl.sum(sum_m2, axis = 0) / D + eps_f)
+                abs_thresh = out_thresh_f * rms
+            else:
+                abs_thresh = 0.0
+
+            cnt_v = tl.zeros((BLOCK,), dtype = tl.float32)
+            ref_v = tl.zeros((BLOCK,), dtype = tl.float32)
+            md_v = tl.zeros((BLOCK,), dtype = tl.float32)
+            dd_v = tl.zeros((BLOCK,), dtype = tl.float32)
+            for off in range(0, D, BLOCK):
+                cols = off + tl.arange(0, BLOCK)
+                mask = cols < D
+                mv = tl.load(m_ptr + row_off + cols, mask = mask, other = 0.0).to(tl.float32)
+                rv = tl.load(r_ptr + row_off + cols, mask = mask, other = 0.0).to(tl.float32)
+                if USE_OUTLIER:
+                    keep = mask & (tl.abs(mv) <= abs_thresh)
+                else:
+                    keep = mask
+                kf = tl.where(keep, 1.0, 0.0)
+                dv = mv - rv
+                cnt_v += kf
+                ref_v += tl.where(keep, mv * mv, 0.0)
+                md_v += tl.where(keep, mv * dv, 0.0)
+                dd_v += tl.where(keep, dv * dv, 0.0)
+
+            cnt = tl.sum(cnt_v, axis = 0)
+            ref_ss = tl.sum(ref_v, axis = 0)
+            md_sum = tl.sum(md_v, axis = 0)
+            dd_sum = tl.sum(dd_v, axis = 0)
+
+            gate = 1.0
+            if delta_min_f > 0.0 or delta_max_f > 0.0:
+                rel_delta = tl.sqrt(dd_sum / tl.maximum(ref_ss, eps_f))
+                if delta_min_f > 0.0:
+                    gate = tl.minimum(gate, rel_delta / delta_min_f)
+                if delta_max_f > 0.0:
+                    gate = tl.where(rel_delta > delta_max_f, gate * (delta_max_f / tl.maximum(rel_delta, eps_f)), gate)
+            w_eff = w_row * gate
+
+            if RMS_MATCH:
+                cnt_safe = tl.maximum(cnt, 1.0)
+                src_ss = tl.maximum(ref_ss + 2.0 * w_eff * md_sum + w_eff * w_eff * dd_sum, 0.0)
+                scale = tl.where(cnt > 0.0, tl.sqrt(ref_ss / cnt_safe + eps_f) / tl.sqrt(src_ss / cnt_safe + eps_f), 1.0)
+            else:
+                scale = 1.0
+
+            for off in range(0, D, BLOCK):
+                cols = off + tl.arange(0, BLOCK)
+                mask = cols < D
+                mv = tl.load(m_ptr + row_off + cols, mask = mask, other = 0.0).to(tl.float32)
+                rv = tl.load(r_ptr + row_off + cols, mask = mask, other = 0.0).to(tl.float32)
+                hv = (mv + w_eff * (mv - rv)) * scale
+                if USE_OUTLIER:
+                    keep_el = tl.abs(mv) <= abs_thresh
+                    res = tl.where(keep_el, hv, mv)
+                else:
+                    res = hv
+                tl.store(out_ptr + row_off + cols, res.to(out_ptr.dtype.element_ty), mask = mask)
+
+        _triton_kernels["loop_cd_hidden"] = _k_loop_cd_hidden
+
+    has_rs = row_omega_scale is not None
+    rs_arg = row_omega_scale.to(device = m_2d.device, dtype = torch.float32).contiguous() if has_rs else m_2d
+    BLOCK = min(1024, triton.next_power_of_2(max(32, D)))
+    _triton_kernels["loop_cd_hidden"][(R,)](
+        m_2d, r_2d, out, rs_arg,
+        float(omega), float(delta_min), float(delta_max), float(outlier_rms_thresh), float(eps),
+        seq_len,
+        D = D,
+        RMS_MATCH = bool(rms_match),
+        USE_OUTLIER = bool(float(outlier_rms_thresh) > 0.0),
+        HAS_ROW_SCALE = has_rs,
+        BLOCK = BLOCK,
+        num_warps = 8 if BLOCK >= 512 else 4,
+    )
+    return out.reshape(orig_shape)
+
+
 def _clamp_slot(idx: int, n_slots: int, max_slot: int | None = None) -> int:
     cap = n_slots - 1
     if max_slot is not None:
@@ -249,9 +394,12 @@ def apply_loop_cd_hidden(
     *,
     rms_match: bool = True,
     outlier_rms_thresh: float = 8.0,
+    delta_min: float = 0.0,
+    delta_max: float = 0.0,
+    row_omega_scale: torch.Tensor | None = None,
     eps: float = 1e-6,
 ) -> torch.Tensor:
-    """Apply optional ratio-preserving LoopCD-Hidden extrapolation across flattened streams."""
+    """Apply optional ratio-preserving & trust-region LoopCD-Hidden extrapolation across flattened streams."""
     if float(omega) == 0.0:
         return m_cur
     if not math.isfinite(float(omega)):
@@ -262,9 +410,24 @@ def apply_loop_cd_hidden(
     if m_ref.shape != orig_shape:
         raise ValueError(f"Shape mismatch: m_cur={tuple(orig_shape)}, m_ref={tuple(m_ref.shape)}")
 
+    if m_cur.is_cuda and m_ref.is_cuda:
+        fused = _triton_loop_cd_hidden(
+            m_cur,
+            m_ref,
+            omega,
+            rms_match = rms_match,
+            outlier_rms_thresh = outlier_rms_thresh,
+            delta_min = delta_min,
+            delta_max = delta_max,
+            row_omega_scale = row_omega_scale,
+            eps = eps,
+        )
+        if fused is not None:
+            return fused
+
     if len(orig_shape) == 4:
-        mf = m_cur.reshape(*orig_shape[:2], orig_shape[2] * orig_shape[3]).float()
-        rf = m_ref.reshape(*orig_shape[:2], orig_shape[2] * orig_shape[3]).float()
+        mf = m_cur.reshape(orig_shape[0], orig_shape[1], orig_shape[2] * orig_shape[3]).float()
+        rf = m_ref.reshape(orig_shape[0], orig_shape[1], orig_shape[2] * orig_shape[3]).float()
     else:
         mf = m_cur.float()
         rf = m_ref.float()
@@ -276,7 +439,28 @@ def apply_loop_cd_hidden(
         keep_mask = torch.ones_like(mf, dtype = torch.bool)
 
     delta = torch.where(keep_mask, mf - rf, torch.zeros_like(mf))
-    h_cd = mf + float(omega) * delta
+
+    w_eff: float | torch.Tensor = float(omega)
+    if row_omega_scale is not None:
+        rs = row_omega_scale.to(device = mf.device, dtype = torch.float32)
+        while rs.ndim < mf.ndim:
+            rs = rs.unsqueeze(-1)
+        w_eff = w_eff * rs
+
+    if float(delta_min) > 0.0 or float(delta_max) > 0.0:
+        km = keep_mask.to(dtype = mf.dtype)
+        ref_ss = torch.sum((mf * km) ** 2, dim = -1, keepdim = True)
+        dd_sum = torch.sum(delta * delta, dim = -1, keepdim = True)
+        rel_delta = torch.sqrt(dd_sum / ref_ss.clamp_min(float(eps)))
+        gate = torch.ones_like(rel_delta)
+        if float(delta_min) > 0.0:
+            gate = torch.clamp_max(gate, rel_delta / float(delta_min))
+        if float(delta_max) > 0.0:
+            cap = float(delta_max) / rel_delta.clamp_min(float(eps))
+            gate = torch.where(rel_delta > float(delta_max), gate * cap, gate)
+        w_eff = w_eff * gate
+
+    h_cd = mf + w_eff * delta
 
     if rms_match:
         if float(outlier_rms_thresh) == 0.0:
@@ -533,6 +717,12 @@ class LoopAdapterConfig:
     loop_cd_ref: str = "prev"
     loop_cd_rms_match: bool = True
     loop_cd_outlier_thresh: float = 8.0
+    loop_cd_delta_min: float = 0.0
+    loop_cd_delta_max: float = 0.0
+    loop_cd_think_only: bool = False
+    adaptive_think: bool = False
+    adaptive_post_think: bool = False
+    t1_skip_coda: bool = False
 
     @classmethod
     def from_env(cls) -> LoopAdapterConfig | None:
@@ -563,6 +753,9 @@ class LoopAdapterConfig:
         fp32_mixer_raw = os.environ.get("EXL3_LOOP_FP32_MIXER", "").strip()
         fp32_mixer = (fp32_mixer_raw == "1")
 
+        dmin_raw = os.environ.get("EXL3_LOOP_CD_DELTA_MIN", "").strip()
+        dmax_raw = os.environ.get("EXL3_LOOP_CD_DELTA_MAX", "").strip()
+
         return cls(
             ckpt_path = str(ckpt_file),
             num_passes = num_passes,
@@ -580,6 +773,12 @@ class LoopAdapterConfig:
             loop_cd_omega = omega,
             loop_cd_ref = str(meta.get("loop_cd_ref", "prev")),
             loop_cd_rms_match = bool(meta.get("loop_cd_rms_match", True)),
+            loop_cd_delta_min = float(dmin_raw) if dmin_raw else 0.0,
+            loop_cd_delta_max = float(dmax_raw) if dmax_raw else 0.0,
+            loop_cd_think_only = (os.environ.get("EXL3_LOOP_CD_THINK_ONLY", "").strip() == "1"),
+            adaptive_think = (os.environ.get("EXL3_LOOP_ADAPTIVE_THINK", "").strip() == "1"),
+            adaptive_post_think = (os.environ.get("EXL3_LOOP_ADAPTIVE_POST_THINK", "").strip() == "1"),
+            t1_skip_coda = (os.environ.get("EXL3_LOOP_T1_SKIP_CODA", "").strip() == "1"),
         )
 
 
@@ -896,6 +1095,9 @@ class LoopAdapter:
                     b_use = b_eff_t.to(rcfg.gate_tensor.device)[:, perm_t] if perm_t is not None else b_eff_t.to(rcfg.gate_tensor.device)
                     merged_w = (rcfg.gate_tensor.float() + (a_t.to(rcfg.gate_tensor.device).float() @ b_use.float())).half().contiguous()
                     if inst == 0:
+                        if self.cfg.t1_skip_coda:
+                            mlp._loop_base_routing_cfg = replace(rcfg)
+                            extra_bytes += merged_w.numel() * merged_w.element_size()
                         rcfg.gate_tensor = merged_w
                         rcfg.gate_tensor_t = None
                         rcfg.gate_i8 = None
@@ -959,19 +1161,34 @@ class LoopAdapter:
         merged_r, merged_ba = self.premerge_static_projections()
         mb = self.vram_bytes() / (1024.0 * 1024.0)
         eff_layers = getattr(model.config, "num_hidden_layers", 48) + (self.cfg.num_passes - 1) * (self.cfg.core_end - self.cfg.core_start)
+        extras = []
+        if self.cfg.loop_cd_delta_min > 0.0 or self.cfg.loop_cd_delta_max > 0.0:
+            extras.append(f"cd_tr=({self.cfg.loop_cd_delta_min},{self.cfg.loop_cd_delta_max})")
+        if self.cfg.loop_cd_think_only:
+            extras.append("cd_think_only=1")
+        if self.cfg.adaptive_think:
+            extras.append("adaptive_think=1")
+        if self.cfg.adaptive_post_think:
+            extras.append("adaptive_post_think=1")
+        if self.cfg.t1_skip_coda:
+            extras.append("t1_skip_coda=1")
+        extra_str = (", " + ", ".join(extras)) if extras else ""
         print(
             f" -- LoopAdapter loaded on {core_dev}: T={self.cfg.num_passes} "
             f"(core [{self.cfg.core_start}..{self.cfg.core_end}), eff_layers={eff_layers}, "
             f"coda={self.cfg.coda_lora_layers}, omega={self.cfg.loop_cd_omega}, "
-            f"merged_routers={merged_r}, merged_ba={merged_ba}, {mb:.1f} MiB)",
+            f"merged_routers={merged_r}, merged_ba={merged_ba}, {mb:.1f} MiB{extra_str})",
             flush = True,
         )
 
     def unload(self) -> None:
         for blk in self.attached_blocks:
             mlp = getattr(blk, "mlp", None)
-            if mlp is not None and hasattr(mlp, "_loop_routing_cfgs"):
-                mlp._loop_routing_cfgs = {}
+            if mlp is not None:
+                if hasattr(mlp, "_loop_routing_cfgs"):
+                    mlp._loop_routing_cfgs = {}
+                if hasattr(mlp, "_loop_base_routing_cfg"):
+                    mlp._loop_base_routing_cfg = None
             attn = getattr(blk, "attn", None)
             if attn is not None and hasattr(attn, "_loop_ba_weights"):
                 attn._loop_ba_weights = {}
@@ -1034,11 +1251,20 @@ class LoopAdapter:
                 m_prev = m_prev.to(self.device)
         return mx.forward_with_mix_a(x, m_prev, ma)
 
-    def apply_loop_cd(self, m_cur: torch.Tensor, m_ref: torch.Tensor) -> torch.Tensor:
+    def apply_loop_cd(
+        self,
+        m_cur: torch.Tensor,
+        m_ref: torch.Tensor,
+        *,
+        row_omega_scale: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         return apply_loop_cd_hidden(
             m_cur,
             m_ref,
             self.cfg.loop_cd_omega,
             rms_match = self.cfg.loop_cd_rms_match,
             outlier_rms_thresh = self.cfg.loop_cd_outlier_thresh,
+            delta_min = self.cfg.loop_cd_delta_min,
+            delta_max = self.cfg.loop_cd_delta_max,
+            row_omega_scale = row_omega_scale,
         )

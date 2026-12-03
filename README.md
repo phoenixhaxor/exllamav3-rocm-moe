@@ -53,6 +53,50 @@ and costs no expert slots.
 
 A Q4 cache for the MTP layer saves almost nothing (one attention layer) and did not help acceptance.
 
+### Tracks #1–#5: 7950X3D CPU MoE Pool Tuning, Eager ROCm Dispatch, Fused Triton LoopCD & Cache-Safe Adaptive Looping (2026-12-03)
+
+End-to-end engineering optimizations for `Qwen3.8-Flash-Next` (`T=2` Looped 64 effective layers, `512K Q8` QSA KV cache, `split=376`, `t=12`, `max_batch_size: 5`, `305 W` power cap):
+
+- **Track #1 — Stage-Split Stall Profiling & Loop-Weighted Water-Filling (`exllamav3/modules/block_sparse_mlp_cpu.py`, `tests/test_moe_waterfill_loop.py`):**
+  - Added `EXL3_SPLIT_PROF=2` exposed GPU wait breakdown (`L0-15`, `L16-31(loop)`, `L32+`, top-8 worst layers), confirming Pass 1 warms the 7950X3D 96 MB 3D V-Cache for Pass 2 (`L0-15: 0.431–0.502 ms` vs `L16-31: 0.282–0.333 ms` vs `L32-47: 0.247–0.299 ms`).
+  - Added opt-in loop-weighted water-filling (`EXL3_MOE_WATERFILL_LOOP=1`, `EXL3_MOE_WATERFILL_LOOP_RANGE`, `EXL3_MOE_WATERFILL_LOOP_WEIGHT`, `EXL3_MOE_WATERFILL_ROWS`) conserving exact `sum(alloc) == L * G` VRAM; kept opt-in (`0`) because uniform learned placement outperformed static loop-weighting (`c1` `50.25` vs `49.93`).
+- **Track #2 — 7950X3D Cache-Line Pool Padding & CCD0 Small-Job Cap (`exllamav3/exllamav3_ext/cpu/moe_mul1.cpp`):**
+  - Eliminated false sharing in `struct Pool` (`alignas(64)` separating dispatch, `done`, and pool state), added Linux `EXL3_MOE_CPU_CORES` ordering, and added small-job CCD0 capping (`EXL3_MOE_CPU_SMALL_WORKERS=8`, `EXL3_MOE_CPU_SMALL_NC=4`, `EXL3_MOE_CPU_PHASE_CAP=1`; 30K dispatch stress test PASS). Lifted `64K` greedy decode by `+7.5%`, `c4` `+1.6%`, `c1` `+0.9%`.
+- **Track #3 — ROCm 7.2.4 HIP Graph Sweep & Opt-In Whole-Stage MTP Graph (`qwen4_exp_mtp.py`, `generator.py`):**
+  - Disabling per-module C++ HIP graphs (`EXL3_NOGRAPH=mlp,gdn,moe,attn`) outperformed both `moe,attn` and `moe` (`c4` `72.69 -> 74.96` `+4.8% vs clean base`, `4K` prefill `+12.4%`, `32K` prefill `+4.8%`, short TTFT `380.8 ms`).
+  - Implemented opt-in `EXL3_MTP_NO_SYNC=1` and whole-stage PyTorch HIP Graph `EXL3_MTP_GRAPH=1` (`forward_from_emb()` + 2-stage `g_pre`/`g_post` capture around dynamic QSA attention, supporting CPU-resident `embed_tokens` with `0.00e+00` bit-exact parity across `bsz=1..4`). Cut MTP draft latency by `-12.4%` (`4.10 -> 3.59 ms`) and hit `69.41 tok/s` `64K` greedy decode, kept opt-in (`0`) due to `+86 MiB` VRAM and E2E `c1`/`c4` overhead.
+- **Track #4 — Fused Triton LoopCD & Cache-Safe Adaptive `T=1/2` Looping (`loop_adapter.py`, `qwen4_exp.py`, `model_ls.py`, `block_sparse_mlp.py`, `gated_delta_net.py`, `pagetable.py`, `job.py`, `generator.py`, `tests/test_loop_adapter.py`):**
+  - Added single-launch `_triton_loop_cd_hidden` (`EXL3_LOOP_TRITON=1`, `-100 MiB` peak VRAM) plus opt-in trust-region gating (`EXL3_LOOP_CD_DELTA_MIN`, `EXL3_LOOP_CD_DELTA_MAX`) and thinking-only CD (`EXL3_LOOP_CD_THINK_ONLY=1`).
+  - Added cache-safe adaptive looping (`EXL3_LOOP_ADAPTIVE_THINK=1`, `EXL3_LOOP_ADAPTIVE_POST_THINK=1`, `EXL3_LOOP_T1_SKIP_CODA=1`): non-thinking turns execute at `T=1` under an isolated `_T1_ROOT_HASH` prefix-cache namespace; thinking turns run full `T=2` inside `<think>` and transition safely to `T=1` after `</think>` with uncached (`random_hash()`) trailing pages and mixed `T=1/T=2` batch partitioning (`18/18` ROCm GPU unit tests PASS).
+- **Track #5 — Self-Distilled `T=2` MTP Alignment Study (`exllamav3/modules/mtp_adapter.py`, `tools/distill_mtp_t2.py`, `tests/test_mtp_adapter.py`):**
+  - Implemented opt-in `MTPOutputAdapter` (`EXL3_MTP_ADAPTER`) and a standalone `T=2` self-distillation pipeline (`7,203` train / `1,596` held-out val samples). Across rank-256/64/32 SwiGLU, channel affine, and 4-param scalar temperature probes, none beat Epoch 0 base MTP (`val_kl=0.6006`, `81.77%` top-1, `88.0%` step-0, `82.29%` overlap, `best_ep=0`), proving the base MTP head is already calibrated to its single-layer capacity under `T=2`. Kept opt-in/off in production (`17/17` tests PASS).
+
+**Recommended Tracks #1–#4 Production Flags (on top of the base serving profile):**
+
+```bash
+export EXL3_MOE_CPU_SMALL_WORKERS=8
+export EXL3_MOE_CPU_SMALL_NC=4
+export EXL3_MOE_CPU_PHASE_CAP=1
+export EXL3_NOGRAPH=mlp,gdn,moe,attn
+export EXL3_LOOP_CD_THINK_ONLY=1
+export EXL3_LOOP_ADAPTIVE_THINK=1
+export EXL3_LOOP_ADAPTIVE_POST_THINK=1
+export EXL3_LOOP_T1_SKIP_CODA=1
+```
+
+**Controlled Dev `:8198` Ledger (`Qwen3.8-Flash-Next` 3.05 bpw YaRN x2, `512K Q8`, `split=376`, `t=12`, `305 W`):**
+
+| Run | Configuration Highlights | `c1` Decode | `c4` Agg. | Prefill `4K / 32K / 64K` | `64K` Decode | Peak VRAM | Think-OFF / Think-ON Eval |
+|---|---|---:|---:|---|---:|---:|---|
+| `t12-r6-clean-base` | Track #0 baseline (`NOGRAPH=moe,attn`) | `50.25` | `71.53` | `565.3 / 1,087.5 / 1,182.7` | `62.61` (`3/3`) | `23.354 GiB` | — |
+| `t12-r4-ccd0-only` | `+ SW=8, NC=4, PC=1` (padded pool) | `50.72` | `72.69` | `566.5 / 1,095.9 / —` | `67.32` (`3/3`) | `23.356 GiB` | — |
+| `t3-r1-nograph-all` | `+ NOGRAPH=mlp,gdn,moe,attn` | `50.39` | `74.96` | `635.6 / 1,140.0 / —` | `66.99` (`3/3`) | `23.354 GiB` | — |
+| `t4-r1-triton-cd` | `+ Fused Triton LoopCD` (full `T=2`) | `51.14` | `71.52` | `535.3 / 1,091.7 / 1,190.1` | `68.26` (`3/3`) | `23.254 GiB` | `5/6* (52.99)` / `5/6* (54.54)` |
+| `t4-r3-adaptive-coda` | `+ ADAPTIVE + CD_THINK_ONLY` (`T=1` coda) | `66.34` | `93.22` | `654.0 / — / 1,633.0` | `90.93` (`3/3`) | `22.746 GiB` | `6/6 (69.59)` / `6/6 (55.33)` |
+| **`t4-r4-adaptive-base`** | **`+ T1_SKIP_CODA=1` (Winner)** | **`68.44`** | **`102.84`** | **`656.5 / 1,453.5 / 1,640.4`** | **`100.72` (`3/3`)** | **`22.728 GiB`** | **`6/6 (71.33)` / `6/6 (57.43)`** |
+
+*\*Note: `t4-r1` `5/6` reflected a test-script assertion typo expecting `6` instead of `8` on `[1,1,1,0,0,1,0,0]`, fixed before `t4-r2..r4`. All runs passed `3/3` 64K needle retrieval with `flags=[]` and `4/4` mixed thinking/non-thinking concurrency.*
+
 ### Compact `KVStream` Staging, GPU-Pinned & Coupled-Confidence MTP, and Opt-in BasinKV (2026-12-03)
 
 Targeted zero-precision-loss memory and speculative-decoding optimizations for `Qwen3.8-Flash-Next` (`512K Q8 KV`, `T=2` looped `64` effective layers, `max_batch_size: 5`), plus an engine-agnostic benchmark and roofline toolkit:

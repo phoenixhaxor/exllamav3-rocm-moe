@@ -133,6 +133,29 @@ class Qwen4ExpMTPInputLayer(Module):
     def prepare_for_device(self, x: torch.Tensor, params: dict) -> torch.Tensor:
         return x
 
+    def forward_from_emb(
+        self,
+        emb: torch.Tensor,
+        target_hidden: torch.Tensor,
+        params: dict,
+        out_dtype: torch.dtype | None = None,
+    ):
+        bsz, seq = emb.shape[:2]
+        y = to_device(target_hidden, self.device)
+        stack = y.view(bsz, seq, self.hc_mult, self.hidden_size).float()
+        normed = stack * torch.rsqrt(stack.pow(2).mean(-1, keepdim = True) + self.rms_eps) \
+            * self.norm_hidden_w
+        h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
+        emb = self.pre_fc_norm_embedding.forward(to_device(emb, self.device), params)
+        emb = self.fc_embedding.forward(emb, params)                           # (b, s, D)
+
+        if self.stream_tap:
+            streams = h.float() + emb.float().unsqueeze(-2)
+        else:
+            streams = (h.float().mean(dim = -2) + emb.float()) \
+                .unsqueeze(-2).expand(-1, -1, self.hc_mult, -1)
+        return to2(streams.contiguous(), out_dtype, self.out_dtype)
+
     @override
     def forward(
         self,
@@ -144,12 +167,7 @@ class Qwen4ExpMTPInputLayer(Module):
         assert target_hidden is not None, "Qwen4Exp MTP requires target_hidden"
         assert target_hidden.shape[:-1] == x.shape, \
             f"Qwen4Exp MTP token/state shape mismatch: {tuple(x.shape)} vs {tuple(target_hidden.shape)}"
-        bsz, seq = x.shape
         y = get_for_device(params, "target_hidden", self.device)
-        stack = y.view(bsz, seq, self.hc_mult, self.hidden_size).float()
-        normed = stack * torch.rsqrt(stack.pow(2).mean(-1, keepdim = True) + self.rms_eps) \
-            * self.norm_hidden_w
-        h = self.fc_hidden.forward(normed.half().contiguous(), params)         # (b, s, H, D)
 
         # Token embedding via the attached model (in the TP output worker when the target is TP)
         if not self.attached_model().loaded_tp:
@@ -157,12 +175,4 @@ class Qwen4ExpMTPInputLayer(Module):
         else:
             emb = self.attached_model().tp_producer.send(x)
             emb = self.attached_model().tp_dispatch_master(mp_model_forward_embedding, (emb, params)).half()
-        emb = self.pre_fc_norm_embedding.forward(to_device(emb, self.device), params)
-        emb = self.fc_embedding.forward(emb, params)                           # (b, s, D)
-
-        if self.stream_tap:
-            streams = h.float() + emb.float().unsqueeze(-2)
-        else:
-            streams = (h.float().mean(dim = -2) + emb.float()) \
-                .unsqueeze(-2).expand(-1, -1, self.hc_mult, -1)
-        return to2(streams.contiguous(), out_dtype, self.out_dtype)
+        return self.forward_from_emb(emb, y, params, out_dtype = out_dtype)

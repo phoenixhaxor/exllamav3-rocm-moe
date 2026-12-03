@@ -315,6 +315,13 @@ class Model_LSMixin(ABC):
 
     def _loop_pre_module(self, adapter, module, instance: int, x: torch.Tensor, params: dict, state: dict) -> torch.Tensor:
         lid = getattr(module, "layer_idx", None)
+        if params.get("loop_passes") == 1:
+            if adapter.cfg.t1_skip_coda:
+                params["loop_loras"] = None
+                params["loop_skip_coda"] = True
+            else:
+                params["loop_loras"] = adapter.get_layer_loras(lid, 0) if (lid is not None and lid >= 0) else None
+            return x
         cs, ce = adapter.cfg.core_start, adapter.cfg.core_end
         if lid is not None and lid >= 0:
             if lid == cs and instance == 0 and state["anchor"] is None:
@@ -338,7 +345,17 @@ class Model_LSMixin(ABC):
             params["loop_loras"] = None
         return x
 
-    def _loop_post_module(self, adapter, module, instance: int, x: torch.Tensor, state: dict) -> torch.Tensor:
+    def _loop_post_module(
+        self,
+        adapter,
+        module,
+        instance: int,
+        x: torch.Tensor,
+        state: dict,
+        params: dict | None = None,
+    ) -> torch.Tensor:
+        if params is not None and params.get("loop_passes") == 1:
+            return x
         lid = getattr(module, "layer_idx", None)
         cs, ce, T = adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes
         if lid is not None and lid >= 0:
@@ -353,8 +370,10 @@ class Model_LSMixin(ABC):
                     state["m_prev"] = x
                     state["h_all"] = None
                     if instance == T - 1 and adapter.cfg.loop_cd_omega != 0.0:
-                        m_ref = state["m0"] if adapter.cfg.loop_cd_ref == "first" else state["m_penult"]
-                        x = adapter.apply_loop_cd(x, m_ref)
+                        if params is None or params.get("loop_cd_active", True):
+                            m_ref = state["m0"] if adapter.cfg.loop_cd_ref == "first" else state["m_penult"]
+                            row_scale = params.get("loop_cd_row_scale") if params is not None else None
+                            x = adapter.apply_loop_cd(x, m_ref, row_omega_scale = row_scale)
         return x
 
     def prefill_ls(
@@ -365,9 +384,11 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         adapter = getattr(self, "loop_adapter", None)
+        active_passes = params.get("loop_passes") if adapter is not None else None
+        mods = self.fwd_modules_t1 if (adapter is not None and active_passes == 1 and hasattr(self, "fwd_modules_t1")) else self.fwd_modules
         loop_state = {"anchor": None, "m0": None, "m_prev": None, "m_penult": None, "h_all": None} if adapter is not None else None
         try:
-            for module, instance, idx in self.fwd_modules:
+            for module, instance, idx in mods:
                 params["layer_instance"] = instance
                 pf = (idx, instance) == self.last_kv_module_idx_instance
                 params["prefill"] = pf
@@ -376,12 +397,13 @@ class Model_LSMixin(ABC):
                 x = module.prepare_for_device(x, params)
                 x = module.forward(x, params)
                 if adapter is not None:
-                    x = self._loop_post_module(adapter, module, instance, x, loop_state)
+                    x = self._loop_post_module(adapter, module, instance, x, loop_state, params)
                 if pf:
                     break
         finally:
             if adapter is not None:
                 params.pop("loop_loras", None)
+                params.pop("loop_skip_coda", None)
             params.pop("prefill", None)
         return None
 
@@ -394,8 +416,9 @@ class Model_LSMixin(ABC):
         for h in getattr(self.config, "moe_cpu_hosts", {}).values():
             h.begin_pass()
         from ..modules.transformer import TransformerBlock
-        mods = self.fwd_modules
         adapter = getattr(self, "loop_adapter", None)
+        active_passes = params.get("loop_passes") if adapter is not None else None
+        mods = self.fwd_modules_t1 if (adapter is not None and active_passes == 1 and hasattr(self, "fwd_modules_t1")) else self.fwd_modules
         loop_state = {"anchor": None, "m0": None, "m_prev": None, "m_penult": None, "h_all": None} if adapter is not None else None
         try:
             for i, (module, instance, idx) in enumerate(mods):
@@ -413,10 +436,11 @@ class Model_LSMixin(ABC):
                 )
                 x = module.forward(x, params)
                 if adapter is not None:
-                    x = self._loop_post_module(adapter, module, instance, x, loop_state)
+                    x = self._loop_post_module(adapter, module, instance, x, loop_state, params)
         finally:
             if adapter is not None:
                 params.pop("loop_loras", None)
+                params.pop("loop_skip_coda", None)
             params.pop("resid_defer", None)
         pending = params.pop("resid_pending", None)
         pending_abl = params.pop("resid_pending_abl", None)

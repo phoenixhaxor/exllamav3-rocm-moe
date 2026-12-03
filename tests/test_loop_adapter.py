@@ -511,6 +511,7 @@ def test_gpu_triton_workspace_and_mixer_parity():
     mx0_gpu = adapter.apply_cross_pass_mixer_prepared(1, 0, out_gpu, h_all_gpu)
     adapter.unload()
 
+
     torch.testing.assert_close(out_gpu.cpu(), out_ref, atol = 1e-4, rtol = 1e-4)
     torch.testing.assert_close(mx0_gpu.cpu(), mx0_ref, atol = 1e-4, rtol = 1e-4)
 
@@ -620,3 +621,183 @@ def test_real_checkpoint_loading_and_math(monkeypatch):
         torch.testing.assert_close(h.cpu().float(), h_ref, atol = 2e-3, rtol = 2e-3)
 
     adapter.unload()
+
+
+def test_loop_cd_hidden_triton_and_trust_region():
+    torch.manual_seed(123)
+    # Row 0: tiny delta (0.002), Row 1: normal delta (~0.15), Row 2: large delta (~1.5)
+    base = torch.randn(3, 5, 4, 64, dtype = torch.float32)
+    m_ref = base.clone()
+    m_cur = base.clone()
+    m_cur[0] = m_ref[0] + 0.002 * torch.randn_like(m_ref[0])
+    m_cur[1] = m_ref[1] + 0.15 * torch.randn_like(m_ref[1])
+    m_cur[2] = m_ref[2] + 1.50 * torch.randn_like(m_ref[2])
+
+    # Put an outlier channel that should remain untouched by outlier_rms_thresh
+    m_cur[1, 0, 0, 0] = 100.0
+    m_ref[1, 0, 0, 0] = 0.0
+
+    # Trust-region: delta_min=0.05 attenuates row 0, delta_max=0.40 caps row 2
+    out_raw = apply_loop_cd_hidden(m_cur, m_ref, 0.2, rms_match = True, outlier_rms_thresh = 8.0)
+    out_tr = apply_loop_cd_hidden(
+        m_cur, m_ref, 0.2, rms_match = True, outlier_rms_thresh = 8.0,
+        delta_min = 0.05, delta_max = 0.40,
+    )
+    assert out_tr[1, 0, 0, 0] == 100.0
+    # Tiny-delta row 0 moves much closer to m_cur under trust region; large-delta row 2 is clamped
+    assert (out_tr[0] - m_cur[0]).abs().max() < (out_raw[0] - m_cur[0]).abs().max() * 0.15
+    assert (out_tr[2] - m_cur[2]).abs().max() < (out_raw[2] - m_cur[2]).abs().max() * 0.55
+
+    # Per-row omega scale: row 0 == 0.0 (identity), row 1 == 1.0 (matches unscaled)
+    rs = torch.tensor([0.0, 1.0, 0.0], dtype = torch.float32)
+    out_rs = apply_loop_cd_hidden(
+        m_cur, m_ref, 0.2, rms_match = True, outlier_rms_thresh = 8.0,
+        delta_min = 0.05, delta_max = 0.40, row_omega_scale = rs,
+    )
+    torch.testing.assert_close(out_rs[0], m_cur[0], atol = 1e-5, rtol = 1e-5)
+    torch.testing.assert_close(out_rs[2], m_cur[2], atol = 1e-5, rtol = 1e-5)
+    torch.testing.assert_close(out_rs[1], out_tr[1], atol = 1e-5, rtol = 1e-5)
+
+    if torch.cuda.is_available():
+        free_b, _ = torch.cuda.mem_get_info(0)
+        if free_b >= (128 << 20):
+            from exllamav3.modules.loop_adapter import _triton_loop_cd_hidden
+            for dt, atol in ((torch.float32, 2e-5), (torch.float16, 2e-3)):
+                mc = m_cur[:2, :, :, :].to(device = "cuda:0", dtype = dt)
+                mr = m_ref[:2, :, :, :].to(device = "cuda:0", dtype = dt)
+                # Also shape (2, 17, 4, 64) for wider coverage
+                g_mc = torch.cat([mc] * 4, dim = 1)[:, :17].contiguous()
+                g_mr = torch.cat([mr] * 4, dim = 1)[:, :17].contiguous()
+                ref_cpu = apply_loop_cd_hidden(
+                    g_mc.cpu(), g_mr.cpu(), 0.2, rms_match = True, outlier_rms_thresh = 8.0,
+                    delta_min = 0.05, delta_max = 0.40,
+                    row_omega_scale = torch.tensor([0.0, 1.0], dtype = torch.float32),
+                )
+                tri_gpu = _triton_loop_cd_hidden(
+                    g_mc, g_mr, 0.2, rms_match = True, outlier_rms_thresh = 8.0,
+                    delta_min = 0.05, delta_max = 0.40,
+                    row_omega_scale = torch.tensor([0.0, 1.0], device = "cuda:0", dtype = torch.float32),
+                )
+                assert tri_gpu is not None
+                torch.testing.assert_close(tri_gpu.cpu().float(), ref_cpu.float(), atol = atol, rtol = atol)
+
+
+def test_adaptive_t1_forward_and_skip_coda():
+    hidden, hc, rank = 32, 4, 8
+    tensors = _build_synthetic_ckpt(hidden = hidden, hc_count = hc, rank = rank, core_len = 2, coda_len = 1)
+
+    class _DummyMod:
+        caps = {}
+        device = torch.device("cpu")
+        def __init__(self, layer_idx: int):
+            self.layer_idx = layer_idx
+            self.calls: list[tuple[int, bool, bool]] = []
+        def prepare_for_device(self, x, params):
+            return x
+        def forward(self, x, params):
+            self.calls.append((
+                params["layer_instance"],
+                params.get("loop_loras") is not None,
+                bool(params.get("loop_skip_coda")),
+            ))
+            return x + 0.01
+
+    class _DummyLS(Model_LSMixin):
+        def get_layer_instances(self, layer_idx):
+            return [(layer_idx, 0)]
+
+    for skip_coda in (False, True):
+        cfg = LoopAdapterConfig(
+            ckpt_path = "synthetic", num_passes = 2, core_start = 0, core_end = 2,
+            coda_lora_layers = 1, lora_alpha = 8.0, fp32_lora_eval = False, fp32_mixer = True,
+            entry_rank = rank, mixer_rank = rank, loop_cd_omega = 0.25, t1_skip_coda = skip_coda,
+        )
+        adapter = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = tensors)
+        m0, m1, m2 = _DummyMod(0), _DummyMod(1), _DummyMod(2)
+        m = _DummyLS()
+        m.config = SimpleNamespace(moe_cpu_hosts = {})
+        m.loop_adapter = adapter
+        m.fwd_modules = [(m0, 0, 0), (m1, 0, 1), (m0, 1, 0), (m1, 1, 1), (m2, 0, 2)]
+        m.fwd_modules_t1 = [e for e in m.fwd_modules if e[1] == 0]
+
+        x = torch.randn(1, 3, hc, hidden)
+        out_t1 = m.forward_ls(x.clone(), {"loop_passes": 1})
+        # T=1 runs each block strictly once (instance 0), never calls CD, and skips coda LoRA when configured
+        assert len(m0.calls) == 1 and m0.calls[0][0] == 0
+        assert len(m1.calls) == 1 and m1.calls[0][0] == 0
+        assert len(m2.calls) == 1 and m2.calls[0] == (0, not skip_coda, skip_coda)
+        torch.testing.assert_close(out_t1, x + 0.03)
+
+        # T=2 still runs all 5 block passes
+        out_t2 = m.forward_ls(x.clone(), {"loop_passes": 2})
+        assert len(m0.calls) == 3 and m0.calls[-1][0] == 1
+        assert len(m1.calls) == 3 and m1.calls[-1][0] == 1
+        assert len(m2.calls) == 2 and m2.calls[-1] == (0, True, False)
+        assert out_t2.shape == x.shape
+
+
+def test_thinking_state_and_disjoint_t1_hashes():
+    from exllamav3.generator.generator import Generator
+    from exllamav3.generator.pagetable import Sequence, _T1_ROOT_HASH
+
+    THINK_S, THINK_E, IM_S = 248068, 248069, 248045
+
+    def _mk_gen(*, adaptive_think = True, adaptive_post_think = True, cd_think_only = True):
+        gen = Generator.__new__(Generator)
+        gen._loop_adapter = SimpleNamespace(
+            cfg = LoopAdapterConfig(
+                ckpt_path = "synthetic", num_passes = 2, loop_cd_omega = 0.15,
+                loop_cd_think_only = cd_think_only,
+                adaptive_think = adaptive_think,
+                adaptive_post_think = adaptive_post_think,
+            )
+        )
+        gen._think_start_token_id = THINK_S
+        gen._think_end_token_id = THINK_E
+        gen._im_start_token_id = IM_S
+        return gen
+
+    gen = _mk_gen()
+
+    # 1. enable_thinking=False chat template ends with <think>\n\n</think>\n\n
+    ids_nothink = torch.tensor([[IM_S, 10, 11, THINK_S, 271, THINK_E, 271]], dtype = torch.long)
+    seq_nt = Sequence(ids_nothink, ids_nothink)
+    gen._init_sequence_loop_state(seq_nt)
+    assert seq_nt.loop_passes == 1 and not seq_nt.in_thinking and seq_nt.think_closed
+    assert seq_nt.loop_root_hash == _T1_ROOT_HASH
+
+    # 2. Multi-turn enable_thinking=True: prior turn had </think>, current turn opens <think>
+    ids_think = torch.tensor([[IM_S, 10, THINK_S, 11, THINK_E, 12, IM_S, 20, THINK_S, 198]], dtype = torch.long)
+    seq_t = Sequence(ids_think, ids_think)
+    gen._init_sequence_loop_state(seq_t)
+    assert seq_t.loop_passes == 2 and seq_t.in_thinking and not seq_t.think_closed
+    assert seq_t.loop_root_hash is None
+
+    # Transition on closing </think> token
+    gen._on_seq_token(seq_t, 100)
+    assert seq_t.loop_passes == 2 and seq_t.in_thinking
+    gen._on_seq_token(seq_t, THINK_E)
+    assert seq_t.loop_passes == 1 and not seq_t.in_thinking and seq_t.think_closed and seq_t.loop_t1_uncached
+
+    # 3. Raw prompt (no <think> markers) stays full T=2
+    ids_raw = torch.tensor([[1, 2, 3, 4, 5]], dtype = torch.long)
+    seq_raw = Sequence(ids_raw, ids_raw)
+    gen._init_sequence_loop_state(seq_raw)
+    assert seq_raw.loop_passes == 2 and not seq_raw.in_thinking and seq_raw.loop_root_hash is None
+
+    # 4. Prefix-cache hashes for identical token IDs are identical within T=1, disjoint from T=2
+    prompt = torch.randint(10, 5000, (1, 520), dtype = torch.long)
+    s_t2 = Sequence(prompt, prompt)
+    s_t2.loop_root_hash = None
+    h2, _ = s_t2.prepare(False, 32)
+
+    s_t1_a = Sequence(prompt, prompt)
+    s_t1_a.loop_root_hash = _T1_ROOT_HASH
+    h1a, _ = s_t1_a.prepare(False, 32)
+
+    s_t1_b = Sequence(prompt, prompt)
+    s_t1_b.loop_root_hash = _T1_ROOT_HASH
+    h1b, _ = s_t1_b.prepare(False, 32)
+
+    assert h1a == h1b
+    assert h1a.isdisjoint(h2)

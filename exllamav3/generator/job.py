@@ -313,6 +313,7 @@ class Job:
         # Loop detector
         self.loop_detector = None
         self.stop_on_loop = stop_on_loop
+        self._rq_loop_seq_state = rq_state.get("loop_seq_state")
         if stop_on_loop:
             window_size, min_reps = stop_on_loop
             assert window_size > 1, "Loop detector window size cannot be less than 1"
@@ -694,6 +695,9 @@ class Job:
 
             # Accept new token
             seq.sequence_ids.append(next_token)
+            on_tok = getattr(self.generator, "_on_seq_token", None)
+            if on_tok is not None:
+                on_tok(seq, next_token_i)
             page_before = seq.kv_position // PAGE_SIZE
             seq.kv_position += 1
             pos = seq.kv_position
@@ -707,38 +711,44 @@ class Job:
 
                 page = seq.allocated_pages[page_before]
 
-                if page_before > 0:
-                    last_page = seq.allocated_pages[page_before - 1]
-                    last_hash = last_page.phash
+                if seq.loop_t1_uncached:
+                    page.update_hash(random_hash())
                 else:
-                    last_hash = None
+                    if page_before > 0:
+                        last_page = seq.allocated_pages[page_before - 1]
+                        last_hash = last_page.phash
+                    else:
+                        last_hash = seq.loop_root_hash
 
-                page_ids = seq.sequence_ids.torch_slice(page_before * PAGE_SIZE, page_after * PAGE_SIZE)
-                new_hash = tensor_hash_checksum(page_ids, last_hash)
+                    page_ids = seq.sequence_ids.torch_slice(page_before * PAGE_SIZE, page_after * PAGE_SIZE)
+                    new_hash = tensor_hash_checksum(page_ids, last_hash)
 
-                # If another referenced page has the same hash, switch to referencing that instead
-                if new_hash in self.pagetable.referenced_pages:
-                    new_serial = page.access_serial
-                    page.sub_ref()
-                    page = self.pagetable.referenced_pages[new_hash]
-                    assert page.kv_position == PAGE_SIZE
-                    seq.allocated_pages[page_before] = page
-                    seq.build_block_index_tensor()
-                    page.add_ref(new_serial)
+                    # If another referenced page has the same hash, switch to referencing that instead
+                    if new_hash in self.pagetable.referenced_pages:
+                        new_serial = page.access_serial
+                        page.sub_ref()
+                        page = self.pagetable.referenced_pages[new_hash]
+                        assert page.kv_position == PAGE_SIZE
+                        seq.allocated_pages[page_before] = page
+                        seq.build_block_index_tensor()
+                        page.add_ref(new_serial)
 
-                else:
-                    # If an unreferenced page has the same hash, clear that page
-                    if new_hash in self.pagetable.unreferenced_pages:
-                        up = self.pagetable.unreferenced_pages[new_hash]
-                        up.clear()
+                    else:
+                        # If an unreferenced page has the same hash, clear that page
+                        if new_hash in self.pagetable.unreferenced_pages:
+                            up = self.pagetable.unreferenced_pages[new_hash]
+                            up.clear()
 
-                    # Update the hash
-                    page.update_hash(new_hash)
+                        # Update the hash
+                        page.update_hash(new_hash)
+                    new_hash_next = new_hash
+                if seq.loop_t1_uncached:
+                    new_hash_next = page.phash
 
                 # Allow completing the final page without starting a new one (for requeue)
                 if page_after < len(seq.allocated_pages):
                     page = seq.allocated_pages[page_after]
-                    page.prev_hash = new_hash
+                    page.prev_hash = new_hash_next
                     page.can_revert = False
 
         # Stream output
@@ -1114,6 +1124,13 @@ class Job:
             "sam": self.sam,
             "forced_ids": None if self.forced_ids is None else self.forced_ids[:, self.forced_index:],
             "filters_suspended": self.filters_suspended,
+            "loop_seq_state": (
+                seq.loop_passes,
+                seq.loop_root_hash,
+                seq.loop_t1_uncached,
+                seq.in_thinking,
+                seq.think_closed,
+            ),
         }
 
         serial_number = self.serial_number
@@ -1195,7 +1212,10 @@ class Job:
         # Hash full pages of input IDs
         all_unique_hashes = set()
         all_unique_pages = 0
+        init_seq_loop = getattr(generator, "_init_sequence_loop_state", None)
         for seq in self.sequences:
+            if init_seq_loop is not None:
+                init_seq_loop(seq, self._rq_loop_seq_state if rq else None)
             unique_hashes, unique_pages = seq.prepare(self.prefix_token is not None, self.max_rq_tokens)
             if self.generator.mtp_draft:
                 seq.max_cached_pages = max(0, (len(seq.sequence_ids) - 2) // PAGE_SIZE)
@@ -1323,7 +1343,7 @@ class Job:
             # since the recurrent checkpoint will always be on a page boundary
             p0 = prefill_start // PAGE_SIZE
             p1 = prefill_end // PAGE_SIZE
-            if prefill_start == p0 * PAGE_SIZE and self.generator.recurrent_cache is None:
+            if prefill_start == p0 * PAGE_SIZE and self.generator.recurrent_cache is None and not (p0 == 0 and seq.loop_root_hash is not None):
                 prev_hash = None if p0 == 0 else seq.allocated_pages[p0 - 1].phash
                 best_match = 0
                 best_match_page = None
@@ -1448,6 +1468,12 @@ class Job:
                 }
                 if self.generator.draft_model:
                     params.update(self.generator.draft_model.draft_verifier_params)
+                loop_adapter = getattr(self.generator, "_loop_adapter", None)
+                if loop_adapter is not None:
+                    if seq.loop_passes == 1:
+                        params["loop_passes"] = 1
+                    elif loop_adapter.cfg.loop_cd_think_only:
+                        params["loop_cd_active"] = bool(seq.in_thinking)
                 if self.generator._pf_group is not None:
                     params["pf_group"] = self.generator._pf_group
                 # The next chunk's token ids (with some preceding context), predicted with the same chunking rules,

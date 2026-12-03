@@ -1225,7 +1225,9 @@ class GatedDeltaNet(Module):
                 qkv = self.qkv_proj.forward(x, params)
                 z = self.z_proj.forward(x, params)
             z = z.view(bsz, seqlen, self.num_v_heads, self.v_head_dim)
-            ba_w = self._loop_ba_weights.get(params.get("layer_instance", 0)) if self._loop_ba_weights else None
+            ba_w = None if params.get("loop_skip_coda") else (
+                self._loop_ba_weights.get(params.get("layer_instance", 0)) if self._loop_ba_weights else None
+            )
             if ba_w is not None:
                 xh = x if x.dtype == ba_w.dtype else x.to(ba_w.dtype)
                 ba_out = torch.matmul(xh, ba_w).float()

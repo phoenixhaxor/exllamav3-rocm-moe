@@ -359,6 +359,7 @@ class Qwen4ExpModel(Model):
         relayered.extend(post)
 
         self.fwd_modules = relayered
+        self.fwd_modules_t1 = [entry for entry in relayered if entry[1] == 0]
         self.last_kv_module_idx_instance = (self.last_kv_module_idx, 0)
 
     @override
