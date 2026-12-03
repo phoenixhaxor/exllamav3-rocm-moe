@@ -120,6 +120,7 @@ class NGramEmbedding(Module):
         self._executor = None
         self.prefetch_stats = {"hit": 0, "miss": 0, "retired": 0}
         self._row_dtype = None      # stored row dtype of the unquantized table
+        self._override_stc = None
 
         self.caps.update({"prefer_cpu": True})
 
@@ -127,8 +128,8 @@ class NGramEmbedding(Module):
     def optimizer_targets(self):
         return []
 
-    def _load_aux(self, names: dict[str, str]):
-        stc = self.config.stc
+    def _load_aux(self, names: dict[str, str], stc = None):
+        stc = stc or self.config.stc
         def get(name, optional = False):
             # no_defer: these are consumed (copied) during load(), before a deferred load pass
             # would have filled them
@@ -153,7 +154,20 @@ class NGramEmbedding(Module):
     @override
     def load(self, device: torch.device, **kwargs):
         self.device = device
-        stc = self.config.stc
+        override_file = os.environ.get("EXL3_NGRAM_FILE", "").strip()
+        if override_file:
+            if not os.path.isfile(override_file):
+                raise FileNotFoundError(f"EXL3_NGRAM_FILE not found: {override_file}")
+            from ..loader.safetensors import SafetensorsCollection
+            if self._override_stc is not None:
+                self._override_stc.close()
+            self._override_stc = SafetensorsCollection(override_file)
+            stc = self._override_stc
+        else:
+            if self._override_stc is not None:
+                self._override_stc.close()
+                self._override_stc = None
+            stc = self.config.stc
         parent = self.key.rsplit(".", 1)[0]
 
         def enumerate_shards(suffix):
@@ -189,7 +203,7 @@ class NGramEmbedding(Module):
                 "sizes": f"{self.key}.head_vocab_sizes",
                 "multipliers": f"{self.key}.layer_multipliers",
                 "bias": f"{self.key}.head_bias",
-            })
+            }, stc = stc)
             self.codebook = mul1_codebook(device)
             keys = trellis_keys
 
@@ -205,7 +219,7 @@ class NGramEmbedding(Module):
                 "offsets": f"{parent}.ngram_heads_offsets",
                 "sizes": f"{parent}.ngram_heads_vocab_sizes",
                 "multipliers": f"{parent}.layer_multipliers",
-            })
+            }, stc = stc)
             shapes = shard_shapes(keys)
             assert all(s[1] == ROW_DIM for s in shapes)
 
@@ -232,7 +246,8 @@ class NGramEmbedding(Module):
                 merged = DiskTensorHandle(
                     key = self.key, filename = h0.filename, abs_offset = h0.abs_offset,
                     shape = [self.num_rows, *h0.row_shape], dtype = h0.dtype)
-                stc.find_stc(keys[0]).disk_handles.append(merged)   # closed with the collection
+                owner_stc = stc.find_stc(keys[0]) if hasattr(stc, "find_stc") else stc
+                owner_stc.disk_handles.append(merged)   # closed with the collection
                 self.handles = [merged]
                 self.rows_per_shard = self.num_rows
             if os.name == "nt":
@@ -260,10 +275,15 @@ class NGramEmbedding(Module):
                 self.rows_per_shard = self.num_rows
             if not quantized:
                 self._row_dtype = self.tables[0].dtype
+        if self._override_stc is not None:
+            print(f" -- NGramEmbedding ({self.key}): using EXL3_NGRAM_FILE={override_file} (K={self.K})")
 
     @override
     def unload(self):
         self._drain_prefetch()      # queued workers still read the table; first
+        if self._override_stc is not None:
+            self._override_stc.close()
+            self._override_stc = None
         self.device = None
         self.mode = None
         self.tables = None
@@ -295,7 +315,7 @@ class NGramEmbedding(Module):
         from disk by the workers.
         """
         assert self.mode is not None, "Cannot export module for TP before loading."
-        stc = self.config.stc
+        stc = self._override_stc or self.config.stc
         handles = [stc.get_tensor_handle(k) for k in self._table_keys]
         return {
             "cls": NGramEmbedding,

@@ -93,8 +93,14 @@ static const half2* quantize_codebook(int device, int cb, const at::Tensor& inpu
 // extension through quantize_tiles_scratch, so the layouts always agree
 bool quantize_tiles_use_optimized(int major, int minor, int K, int cb)
 {
+#ifdef __HIP_PLATFORM_AMD__
+    if (K <= 2) return false;
+#endif
     if (const char* env = std::getenv("EXL3_QT_OPTIMIZED"))
         return env[0] == '1';
+#ifdef __HIP_PLATFORM_AMD__
+    if (major == 11 && K >= 3) return true;
+#endif
     if (major == 12) return true;
     if (major == 8 && minor == 9)
         return K == 1 || K == 2 || K == 4 || K == 5 || (K == 7 && cb == 0) || K == 8;
@@ -120,7 +126,11 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
     const auto* props = at::cuda::getDeviceProperties(device);
     const bool optimized = quantize_tiles_use_optimized(props->major, props->minor, K, cb);
     const int edges = 65536 >> K;
+#ifdef __HIP_PLATFORM_AMD__
+    const int cost_arrays = optimized && K == 1 ? 1 : (K >= 3 ? 2 : 0);
+#else
     const int cost_arrays = optimized && K == 1 ? 1 : (K >= 2 ? 2 : 0);
+#endif
     const int shmem = cost_arrays * edges * sizeof(half) + L * sizeof(half) + 64 + 128;
     const auto& instances = optimized ? quantize_tiles_optimized_instances : quantize_tiles_kernel_instances;
     const auto& instances_l160 = optimized ? quantize_tiles_optimized_instances_l160 : quantize_tiles_kernel_instances_l160;

@@ -86,7 +86,12 @@ void quantize_tiles_kernel
     int* sh_idx = (int*) sh; sh += 32 * sizeof(int);
 
     half* sh_temp_costs = (half*) sh;
-    half* temp_costs = K >= 2 ? sh_temp_costs : temp_costs_ptr + 2 * edges * tile_idx;
+#ifdef __HIP_PLATFORM_AMD__
+    constexpr bool qt_costs_in_shmem = (K >= 3);
+#else
+    constexpr bool qt_costs_in_shmem = (K >= 2);
+#endif
+    half* temp_costs = qt_costs_in_shmem ? sh_temp_costs : temp_costs_ptr + (size_t) 2 * edges * tile_idx;
     half* temp_costs_inc = temp_costs + edges;
 
     for (int i = thread; i < L; i += NT) sh_input_tile[i] = __float2half_rn(input_tile[i]);

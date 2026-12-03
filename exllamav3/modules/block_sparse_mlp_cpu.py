@@ -95,6 +95,24 @@ def _plain_cpu_copy(t: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _get_cpu_overlay_stc(config):
+    """Cached SafetensorsCollection for EXL3_MOE_CPU_OVERLAY (files/dirs overriding cold CPU
+    experts' weights/aux without modifying the base checkpoint)."""
+    from ..model.moe_cpu_host import parse_moe_cpu_overlay_paths
+    paths = parse_moe_cpu_overlay_paths()
+    if not paths:
+        return None
+    ip = config.infer_params
+    ov = getattr(ip, "_moe_cpu_overlay_stc", None)
+    if ov is None:
+        from ..loader.safetensors import SafetensorsCollection
+        ov = SafetensorsCollection(paths[0])
+        for p in paths[1:]:
+            ov.add_tensor_files(p, warn_if_override = False)
+        ip._moe_cpu_overlay_stc = ov
+    return ov
+
+
 def _arena_fast_path_eligible(m) -> bool:
     host = getattr(m, "cpu_host", None)
     li = getattr(m, "cpu_layer_idx", None)
@@ -120,10 +138,11 @@ def _plan_swap_candidates(reg, budget: int):
     # Staged pinned copies in stream order, then one synchronize per device
     host_bufs = []
     for m in reg:
-        mp_h = torch.empty(m._split_map.shape, dtype = torch.long, pin_memory = True)
-        hist_h = torch.empty(m._split_hist.shape, dtype = torch.float, pin_memory = True)
-        mp_h.copy_(m._split_map, non_blocking = True)
-        hist_h.copy_(m._split_hist, non_blocking = True)
+        pin = m.device is not None
+        mp_h = torch.empty(m._split_map.shape, dtype = torch.long, pin_memory = pin)
+        hist_h = torch.empty(m._split_hist.shape, dtype = torch.float, pin_memory = pin)
+        mp_h.copy_(m._split_map, non_blocking = pin)
+        hist_h.copy_(m._split_hist, non_blocking = pin)
         m._split_hist.mul_(0.5)
         host_bufs.append((m, mp_h, hist_h))
     for d in devs:
@@ -155,7 +174,8 @@ def _plan_swap_candidates(reg, budget: int):
             slot = int(mp_l[r_cold])
             local = int(mp_l[r_hot]) - first
             dst = [lst[slot].inner for lst in gpu]
-            if sum(d.trellis.numel() * 2 for d in dst) != exp_b:
+            if not m.cpu_host.is_stream_compatible(m.cpu_layer_idx, local) \
+                    or sum(d.trellis.numel() * 2 for d in dst) != exp_b:
                 continue
             pairs.append((m, r_cold, r_hot, slot, local))
             nswaps += 1
@@ -965,24 +985,31 @@ class BlockSparseMLP_CPU:
         biases), in which case the caller falls back to the normal path.
         """
         stc = self.config.stc
+        ov_stc = _get_cpu_overlay_stc(self.config)
+        def stc_for(key: str):
+            if ov_stc is not None and ov_stc.has_tensor(key + ".trellis"):
+                return ov_stc
+            return stc
         cpu = torch.device("cpu")
         experts = self.gates + self.ups + self.downs
 
         # Eligibility probe on the first expert of each projection before fetching bulk data
         probe = ([self.gates[0]] if self.gated else []) + [self.ups[0], self.downs[0]]
         for l in probe:
-            if stc.get_tensor(l.key + ".mul1", cpu, optional = True) is None:
+            l_stc = stc_for(l.key)
+            if l_stc.get_tensor(l.key + ".mul1", cpu, optional = True) is None:
                 print(f" !! {self.key}: experts are not mul1, CPU offload skipped")
                 return False
 
         def hdr_shape(l):
-            return stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
+            l_stc = stc_for(l.key)
+            return l_stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
         for l in probe:
             if hdr_shape(l)[-1] // 16 > 8:
                 print(f" !! {self.key}: K > 8, CPU offload skipped")
                 return False
         def bias_keys(ls):
-            has = [(l.key + ".bias") in stc.tensor_file_map for l in ls]
+            has = [(l.key + ".bias") in stc_for(l.key).tensor_file_map for l in ls]
             if any(has) and not all(has):
                 print(f" !! {self.key}: mixed expert biases, CPU offload skipped")
                 return None
@@ -1033,18 +1060,25 @@ class BlockSparseMLP_CPU:
         self.cpu_host = host
         self.cpu_component = comp
         def dims_of(l):
-            s = stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
+            l_stc = stc_for(l.key)
+            s = l_stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
             return (s[0] * 16, s[1] * 16, s[2] // 16)
-        gd = dims_of(self.gates[0]) if self.gated else None
-        ud = dims_of(self.ups[0])
-        dd = dims_of(self.downs[0])
+        base_idx = 0
+        if ov_stc is not None:
+            for ei in range(len(self.ups)):
+                if not ov_stc.has_tensor(self.ups[ei].key + ".trellis"):
+                    base_idx = ei
+                    break
+        gd = dims_of(self.gates[base_idx]) if self.gated else None
+        ud = dims_of(self.ups[base_idx])
+        dd = dims_of(self.downs[base_idx])
         hi, ho = ud[0], dd[1]
 
         # Small per-expert tensors resident on the GPU for the streamed-prefill dequant path
         # (lists, not stacks: the fetches may be deferred and fill in place)
         def fetch_aux(ls, suffix, optional = False):
-            out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,
-                                  float2half = True) for l in ls]
+            out = [stc_for(l.key).get_tensor(l.key + suffix, self.device, optional = optional,
+                                             float2half = True) for l in ls]
             return out if not optional or out[0] is not None else None
         aux = dict(
             suh_u = fetch_aux(self.ups, ".suh"), svh_u = fetch_aux(self.ups, ".svh"),
@@ -1084,23 +1118,30 @@ class BlockSparseMLP_CPU:
         proceeds with the normal load, which now loads just the GPU slice.
         """
         stc = self.config.stc
+        ov_stc = _get_cpu_overlay_stc(self.config)
+        def stc_for(key: str):
+            if ov_stc is not None and ov_stc.has_tensor(key + ".trellis"):
+                return ov_stc
+            return stc
         cpu = torch.device("cpu")
         first = self.num_experts - split_k
 
         # Same eligibility probes as the whole-layer path, on the tail experts
         probe = ([self.gates[first]] if self.gated else []) + [self.ups[first], self.downs[first]]
         for l in probe:
-            if stc.get_tensor(l.key + ".mul1", cpu, optional = True) is None:
+            l_stc = stc_for(l.key)
+            if l_stc.get_tensor(l.key + ".mul1", cpu, optional = True) is None:
                 print(f" !! {self.key}: experts are not mul1, CPU split skipped")
                 return False
         def hdr_shape(l):
-            return stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
+            l_stc = stc_for(l.key)
+            return l_stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
         for l in probe:
             if hdr_shape(l)[-1] // 16 > 8:
                 print(f" !! {self.key}: K > 8, CPU split skipped")
                 return False
         def bias_keys(ls):
-            has = [(l.key + ".bias") in stc.tensor_file_map for l in ls[first:]]
+            has = [(l.key + ".bias") in stc_for(l.key).tensor_file_map for l in ls[first:]]
             if any(has) and not all(has):
                 print(f" !! {self.key}: mixed expert biases, CPU split skipped")
                 return None
@@ -1159,16 +1200,23 @@ class BlockSparseMLP_CPU:
         self.cpu_component = comp
 
         def dims_of(l):
-            s = stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
+            l_stc = stc_for(l.key)
+            s = l_stc.list_tensors(l.key)[l.key + ".trellis"]["shape"]
             return (s[0] * 16, s[1] * 16, s[2] // 16)
-        gd = dims_of(self.gates[first]) if self.gated else None
-        ud = dims_of(self.ups[first])
-        dd = dims_of(self.downs[first])
+        base_idx = first
+        if ov_stc is not None:
+            for ei in range(first, len(self.ups)):
+                if not ov_stc.has_tensor(self.ups[ei].key + ".trellis"):
+                    base_idx = ei
+                    break
+        gd = dims_of(self.gates[base_idx]) if self.gated else None
+        ud = dims_of(self.ups[base_idx])
+        dd = dims_of(self.downs[base_idx])
         hi, ho = ud[0], dd[1]
 
         def fetch_aux(ls, suffix, optional = False):
-            out = [stc.get_tensor(l.key + suffix, self.device, optional = optional,
-                                  float2half = True) for l in ls[first:]]
+            out = [stc_for(l.key).get_tensor(l.key + suffix, self.device, optional = optional,
+                                             float2half = True) for l in ls[first:]]
             return out if not optional or out[0] is not None else None
         aux = dict(
             suh_u = fetch_aux(self.ups, ".suh"), svh_u = fetch_aux(self.ups, ".svh"),
@@ -1312,7 +1360,8 @@ class BlockSparseMLP_CPU:
         dst = [lst[slot].inner for lst in gpu]
         spec = host.specs[li]
         exp_b = spec["expert_bytes"]
-        if sum(d.trellis.numel() * 2 for d in dst) != exp_b:
+        if not host.is_stream_compatible(li, local) \
+                or sum(d.trellis.numel() * 2 for d in dst) != exp_b:
             return False
         from ..ext import exllamav3_ext as ext
         swz = _moe_arena_swizzle()
@@ -1389,6 +1438,11 @@ class BlockSparseMLP_CPU:
         if fast is not None:
             return fast
         stc = self.config.stc
+        ov_stc = _get_cpu_overlay_stc(self.config)
+        def stc_for(key: str):
+            if ov_stc is not None and ov_stc.has_tensor(key + ".trellis"):
+                return ov_stc
+            return stc
         slot = int(mp[r_cold])
         full_g, full_u, full_d = self._split_saved_lists_ref()
         proj = ([(full_g, self.gates)] if self.gated else []) \
@@ -1397,7 +1451,7 @@ class BlockSparseMLP_CPU:
         for full, cur in proj:
             src_key = full[r_hot].key
             dst = cur[slot].inner
-            shp = stc.list_tensors(src_key)[src_key + ".trellis"]["shape"]
+            shp = stc_for(src_key).list_tensors(src_key)[src_key + ".trellis"]["shape"]
             if list(shp) != list(dst.trellis.shape):
                 return False
             pairs.append((src_key, dst))
@@ -1407,17 +1461,18 @@ class BlockSparseMLP_CPU:
             k_cold = full[r_cold].key
             k_hot = full[r_hot].key
             sc = stc.list_tensors(k_cold)[k_cold + ".trellis"]["shape"]
-            sh = stc.list_tensors(k_hot)[k_hot + ".trellis"]["shape"]
+            sh = stc_for(k_hot).list_tensors(k_hot)[k_hot + ".trellis"]["shape"]
             if list(sc) != list(sh):
                 return False
 
         for src_key, dst in pairs:
-            dst.trellis.copy_(stc.get_tensor(src_key + ".trellis", dst.trellis.device))
-            dst.suh.copy_(stc.get_tensor(src_key + ".suh", dst.suh.device, float2half = True))
-            dst.svh.copy_(stc.get_tensor(src_key + ".svh", dst.svh.device, float2half = True))
+            src_stc = stc_for(src_key)
+            dst.trellis.copy_(src_stc.get_tensor(src_key + ".trellis", dst.trellis.device))
+            dst.suh.copy_(src_stc.get_tensor(src_key + ".suh", dst.suh.device, float2half = True))
+            dst.svh.copy_(src_stc.get_tensor(src_key + ".svh", dst.svh.device, float2half = True))
             if getattr(dst, "bias", None) is not None:
-                b = stc.get_tensor(src_key + ".bias", dst.bias.device, optional = True,
-                                   float2half = True)
+                b = src_stc.get_tensor(src_key + ".bias", dst.bias.device, optional = True,
+                                       float2half = True)
                 if b is not None:
                     dst.bias.copy_(b)
 

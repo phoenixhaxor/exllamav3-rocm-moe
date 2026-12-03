@@ -60,6 +60,18 @@ def _align64(x):
     return (x + 63) & ~63
 
 
+def parse_moe_cpu_overlay_paths(raw: str | None = None) -> list[str]:
+    """Parse EXL3_MOE_CPU_OVERLAY (comma-separated .safetensors files or dirs), validating existence."""
+    val = os.environ.get("EXL3_MOE_CPU_OVERLAY", "") if raw is None else raw
+    if not val:
+        return []
+    paths = [p.strip() for p in val.split(",") if p.strip()]
+    for p in paths:
+        if not os.path.exists(p):
+            raise FileNotFoundError(f"EXL3_MOE_CPU_OVERLAY path not found: {p}")
+    return paths
+
+
 class MoeCpuTuning:
     """
     Tunable knobs for the CPU MoE offload path, collected in one place: env vars are read once
@@ -370,7 +382,7 @@ class _HugeArena:
         return dst.view(tensor.dtype).view(tensor.shape)
 
 
-def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = ""):
+def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False, huge = "", overlay_paths = ()):
     """
     Child entry point: receives ("layer", spec) messages, loading each layer's expert tensors
     (deferred, multithreaded) and acking, until ("start", shm_name, layout) switches it into the
@@ -401,6 +413,8 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
     shm = None
     try:
         stc = SafetensorsCollection(model_dir)
+        for p in overlay_paths:
+            stc.add_tensor_files(p, warn_if_override = False)
         cpu = torch.device("cpu")
         # Pinned mode: memfd-backed chunks, published to the parent as they are created
         arena = _HugeArena(shared = pinned, huge = huge, conn = conn if pinned else None)
@@ -429,20 +443,26 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
             """Per expert: the gate/up/down trellis tensors back to back (one contiguous
             expert block in (g, u, d) order, the layout the stager produces and the DMA unit
             of the pinned-arena streamed path), then the small aux tensors. Returns the
-            per-projection lists and the per-expert (chunk, byte offset) of each block."""
-            gs, us, ds, blocks = [], [], [], []
+            per-projection lists, per-expert (chunk, byte offset) of each block, total
+            trellis bytes per expert, and (Kg, Ku, Kd) tuples per expert."""
+            gs, us, ds, blocks, expert_bytes, expert_ks = [], [], [], [], [], []
             for e in range(len(u)):
                 projs = ([g[e]] if g else []) + [u[e], d[e]]
                 total = sum(nbytes(t[0]) for t in projs)
                 assert all(nbytes(t[0]) % 64 == 0 for t in projs), "trellis size not 64-byte aligned"
                 blocks.append(arena.reserve(total))
+                expert_bytes.append(total)
+                kg = g[e][0].shape[2] // 16 if g else None
+                ku = u[e][0].shape[2] // 16
+                kd = d[e][0].shape[2] // 16
+                expert_ks.append((kg, ku, kd))
                 trellis = [rehome_trellis(t[0]) for t in projs]
                 aux = [(arena.rehome(t[1]), arena.rehome(t[2]), arena.rehome(t[3])) for t in projs]
                 if g:
                     gs.append((trellis[0],) + aux[0])
                 us.append((trellis[-2],) + aux[-2])
                 ds.append((trellis[-1],) + aux[-1])
-            return gs, us, ds, blocks
+            return gs, us, ds, blocks, expert_bytes, expert_ks
 
         def biases(ts):
             return [t[3] for t in ts] if ts and ts[0][3] is not None else []
@@ -465,7 +485,7 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                 stc.end_deferred_load()
                 # Copy into the hugepage-backed arena now that the deferred reads have actually
                 # populated these tensors
-                g, u, d, blocks = rehome_experts(g, u, d)
+                g, u, d, blocks, expert_bytes, expert_ks = rehome_experts(g, u, d)
                 cext.exl3_moe_cpu_make_layer(
                     [t[0] for t in g], [t[1] for t in g], [t[2] for t in g],
                     [t[0] for t in u], [t[1] for t in u], [t[2] for t in u],
@@ -481,9 +501,8 @@ def _moe_cpu_child_main(conn, model_dir, threads, stage_threads, pinned = False,
                     ctypes.CDLL(None).malloc_trim(0)
                 except Exception:
                     pass
-                # The ack carries the expert block locations (only meaningful to a parent that
-                # maps the arena)
-                conn.send(("ok", blocks if pinned else None))
+                # The ack carries the expert block locations and per-expert sizes/bitwidths
+                conn.send(("ok", blocks if pinned else None, expert_bytes, expert_ks))
             elif msg[0] == "start":
                 shm_name, layout = msg[1], msg[2]
                 break
@@ -658,6 +677,9 @@ class MoeCpuHost:
         self.arena_maps = []
         self.arena_views = []
         self.layer_blocks = []
+        self.layer_expert_bytes = []
+        self.layer_expert_k = []
+        self.overlay_paths = parse_moe_cpu_overlay_paths()
         self.batch_recon = TUNING.stream_batch_recon
 
     def _spawn(self):
@@ -668,7 +690,8 @@ class MoeCpuHost:
         self.proc = ctx.Process(
             target = _moe_cpu_child_main,
             args = (child_conn, self.model_dir, self.threads, self.stage_threads,
-                    self.pinned, TUNING.arena_huge if self.pinned else ""),
+                    self.pinned, TUNING.arena_huge if self.pinned else "",
+                    tuple(self.overlay_paths)),
             daemon = True,
         )
         self.proc.start()
@@ -687,6 +710,8 @@ class MoeCpuHost:
             if msg[0] == "ok":
                 # Layer acks arrive in registration order: entry i describes specs[i]
                 self.layer_blocks.append(msg[1] if len(msg) > 1 else None)
+                self.layer_expert_bytes.append(msg[2] if len(msg) > 2 else None)
+                self.layer_expert_k.append(msg[3] if len(msg) > 3 else None)
                 self.acked += 1
             elif msg[0] == "chunk":
                 self._attach_chunk(msg[1], msg[2], msg[3])
@@ -919,6 +944,52 @@ class MoeCpuHost:
                ("avx512-bw" if ext.exl3_moe_cpu_has_avx512_bw() else \
                ("avx2" if ext.exl3_moe_cpu_has_avx2() else "scalar")))
         print(f" -- CPU MoE worker started: {len(self.specs)} layers, {kern}, {self.threads} threads")
+        k_counts = {}
+        total_bytes = 0
+        for li in range(len(self.specs)):
+            eb_list = self.layer_expert_bytes[li] if li < len(self.layer_expert_bytes) else None
+            ek_list = self.layer_expert_k[li] if li < len(self.layer_expert_k) else None
+            if eb_list:
+                total_bytes += sum(eb_list)
+            if ek_list:
+                for ek in ek_list:
+                    k_counts[ek] = k_counts.get(ek, 0) + 1
+        if self.overlay_paths or len(k_counts) > 1:
+            dist = ", ".join(
+                f"K={ek[1] if ek[0] is None and ek[1] == ek[2] else ek}: {cnt}"
+                for ek, cnt in sorted(k_counts.items(), key = lambda kv: str(kv[0]))
+            )
+            print(f" -- CPU MoE expert bitwidths: {dist} ({total_bytes / 1e9:.2f} GB trellis, "
+                  f"overlays={len(self.overlay_paths)})")
+
+    def expert_bytes_of(self, layer_idx: int, local_idx: int) -> int | None:
+        if layer_idx < len(self.layer_expert_bytes):
+            eb = self.layer_expert_bytes[layer_idx]
+            if eb is not None:
+                return eb[local_idx]
+        return self.specs[layer_idx].get("expert_bytes")
+
+    def expert_k_of(self, layer_idx: int, local_idx: int) -> tuple | None:
+        if layer_idx < len(self.layer_expert_k):
+            ek = self.layer_expert_k[layer_idx]
+            if ek is not None:
+                return ek[local_idx]
+        pd = self.specs[layer_idx].get("proj_dims")
+        if not pd:
+            return None
+        return (pd["g"][2] if pd.get("g") else None, pd["u"][2], pd["d"][2])
+
+    def is_stream_compatible(self, layer_idx: int, local_idx: int) -> bool:
+        spec = self.specs[layer_idx]
+        exp_b = spec.get("expert_bytes")
+        if exp_b is None or self.expert_bytes_of(layer_idx, local_idx) != exp_b:
+            return False
+        pd = spec.get("proj_dims")
+        if pd is not None:
+            ek = self.expert_k_of(layer_idx, local_idx)
+            if ek is not None and ek != (pd["g"][2] if pd.get("g") else None, pd["u"][2], pd["d"][2]):
+                return False
+        return True
 
     def _start_watchdog(self):
         """
@@ -1385,7 +1456,7 @@ class MoeCpuHost:
             counts1.scatter_add_(0, shifted, torch.ones_like(shifted))
             counts1_h = counts1.tolist()
             neg, counts_h = counts1_h[0], counts1_h[1:]
-            streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"]]
+            streamed = [e for e in range(E) if counts_h[e] >= st["stream_t"] and self.is_stream_compatible(layer_idx, e)]
             if TUNING.stream_debug:
                 n_str = sum(counts_h[e] for e in streamed)
                 print(f" -- stream L{layer_idx}: rows {rows}, streamed experts "
