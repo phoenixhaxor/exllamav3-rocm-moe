@@ -97,6 +97,7 @@ def attn_dispatch(
     sinks: torch.Tensor | None = None,
     dispatch_cache: dict | None = None,
     max_kv_len: int | None = None,
+    q_cache_override: tuple | None = None,
 ):
     """
     Select and run the first compatible attention implementation for the supplied tensors.
@@ -112,7 +113,12 @@ def attn_dispatch(
     # kernels when possible: new K/V are quantized into the cache up front and never
     # materialized as full fp16 cache-sized temporaries
     q_cache = None
-    if cache is not None:
+    if q_cache_override is not None:
+        assert block_table is not None
+        assert cache_seqlens is not None
+        q_cache = q_cache_override
+        k_cache, v_cache = None, None
+    elif cache is not None:
         assert block_table is not None
         assert cache_seqlens is not None
         layer = cache if isinstance(cache, CacheLayer) else cache.layers[cache_idx, cache_instance or 0]

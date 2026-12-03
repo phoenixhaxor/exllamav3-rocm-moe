@@ -977,9 +977,17 @@ class Attention(Module):
 
 
     def cache_layer_type(self, default, kwargs: dict):
-        """QSA modules need the indexer side planes on their cache layer: map the requested
-        K/V layer type to its planes-carrying variant (fp16 or quantized)."""
+        """Map requested K/V cache layer types to indexer- or BasinKV-carrying variants."""
         if self.qsa_indexer is None:
+            from ..cache.quant import CacheLayer_quant
+            from ..cache.basin import CacheLayer_basin_quant, basin_kv_enabled
+            if (
+                basin_kv_enabled() and
+                self.sliding_window == -1 and
+                issubclass(default, CacheLayer_quant) and
+                kwargs.get("compand_a", 0.0) == 0.0
+            ):
+                return CacheLayer_basin_quant, kwargs
             return default, kwargs
         from ..cache.fp16 import CacheLayer_fp16
         from ..cache.quant import CacheLayer_quant
@@ -1074,16 +1082,26 @@ class Attention(Module):
         qsa_q_idx = None
         qsa_layer = None
         qsa_seqlens_cpu = None
+        basin_layer = None
+        basin_seqlens_cpu = None
         if self.qsa_indexer is not None:
             from ..cache import CacheLayer as _CL
             qsa_layer = cache if isinstance(cache, _CL) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
             qsa_seqlens_cpu = get_for_device(params, "cache_seqlens", "cpu")
             qsa_sparse = int(qsa_seqlens_cpu.max().item()) + seqlen > self.qsa_indexer.sparse_threshold()
+        elif cache is not None:
+            from ..cache import CacheLayer as _CL
+            from ..cache.basin import CacheLayer_basin_quant
+            cand_layer = cache if isinstance(cache, _CL) else cache.layers[self.layer_idx, params.get("layer_instance") or 0]
+            if isinstance(cand_layer, CacheLayer_basin_quant):
+                basin_layer = cand_layer
+                basin_seqlens_cpu = get_for_device(params, "cache_seqlens", "cpu")
 
         # Graph-captured C++ path for the whole decode attention block (causality is baked
         # into the slot kernels, so non-causal callers like the DFlash draft graph too)
         if (
             _bc_attn_enable and non_causal_spans is None and
+            basin_layer is None and
             not params.get("loop_loras") and
             bsz <= _bc_max_bsz and seqlen <= _bc_max_qlen
         ):
@@ -1131,6 +1149,51 @@ class Attention(Module):
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu,
                                                dense = not qsa_sparse)
+        elif basin_layer is not None:
+            basin_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
+            basin_layer.indexer.update_planes(basin_layer, k, block_table, basin_seqlens_cpu)
+            if (
+                seqlen >= basin_layer.basin_cfg.prefill_dense_min or
+                non_causal_spans is not None or
+                self.sinks is not None
+            ):
+                bt_dispatch = block_table
+                if basin_layer.kv_stream is not None:
+                    if getattr(basin_layer.kv_stream, "compact_stage", False):
+                        (st_qk, st_qv, st_sk, st_sv), bt_dispatch = basin_layer.kv_stream.stage_compact(
+                            block_table, basin_seqlens_cpu, seqlen
+                        )
+                    else:
+                        st_qk, st_qv, st_sk, st_sv = basin_layer.kv_stream.stage(
+                            block_table, basin_seqlens_cpu, seqlen
+                        )
+                    q_ov = (st_qk, st_sk, st_qv, st_sv, basin_layer.k_bits, basin_layer.v_bits)
+                else:
+                    q_ov = basin_layer.get_qkv()
+                o = attn_dispatch(
+                    q = q,
+                    k = k,
+                    v = v,
+                    cache = cache,
+                    cache_idx = self.layer_idx,
+                    cache_instance = params.get("layer_instance"),
+                    block_table = bt_dispatch,
+                    cache_seqlens = cache_seqlens,
+                    causal = causal,
+                    sm_scale = self.sm_scale,
+                    window_size = self.sliding_window,
+                    softcap = self.logit_softcapping,
+                    non_causal_spans = non_causal_spans,
+                    sinks = self.sinks,
+                    dispatch_cache = self.dispatch_cache,
+                    max_kv_len = int(basin_seqlens_cpu.max().item()),
+                    q_cache_override = q_ov,
+                )
+            else:
+                dense = (int(basin_seqlens_cpu.max().item()) + seqlen) <= basin_layer.indexer.sparse_threshold()
+                o = basin_layer.indexer.sparse_attend(
+                    basin_layer, self, q, block_table, basin_seqlens_cpu, dense = dense
+                )
         else:
             # QSA dense regime: the past is bounded by the sparse threshold, which lets the
             # quantized-cache prefill size its staging to the window instead of the job's pages

@@ -716,14 +716,20 @@ class QSAIndexer(Module):
                     qc = (kvs.s_sk, kvs.s_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
                 )
             else:
-                st_qk, st_qv, st_sk, st_sv = kvs.stage(block_table, cache_seqlens_cpu, seq)
-                bt_rows = block_table.int().unsqueeze(1).expand(bsz, seq, -1) \
+                if getattr(kvs, "compact_stage", False):
+                    (st_qk, st_qv, st_sk, st_sv), bt_st = kvs.stage_compact(block_table, cache_seqlens_cpu, seq)
+                else:
+                    st_qk, st_qv, st_sk, st_sv = kvs.stage(block_table, cache_seqlens_cpu, seq)
+                    bt_st = block_table
+                bt_rows_st = bt_st.int().unsqueeze(1).expand(bsz, seq, -1) \
                     .reshape(R, -1).contiguous()
                 o = qsa_sparse_attend_rows(
                     q_rows, st_qk, st_qv, indices, attn.sm_scale,
-                    block_table = bt_rows, page_size = st_qk.shape[1],
+                    block_table = bt_rows_st, page_size = st_qk.shape[1],
                     qc = (st_sk, st_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
                 )
+                if not getattr(kvs, "compact_stage", False):
+                    bt_rows = bt_rows_st
             if kvs.verify:
                 # Debug (EXL3_KV_STREAM_VERIFY=1): the same reader straight over the host copy must agree bit for bit
                 if bt_rows is None:

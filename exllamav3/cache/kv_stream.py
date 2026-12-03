@@ -13,6 +13,8 @@ from exllamav3.ext import exllamav3_ext as ext
 kv_stream_enabled = os.environ.get("EXL3_KV_STREAM", "0") != "0"
 kv_stream_min = int(os.environ.get("EXL3_KV_STREAM_MIN", 65536))
 kv_stream_slots = int(os.environ.get("EXL3_KV_STREAM_SLOTS", 8192))
+kv_stream_compact_stage = os.environ.get("EXL3_KV_STREAM_COMPACT_STAGE", "1") != "0"
+kv_stream_stage_cap_pages = int(os.environ.get("EXL3_KV_STREAM_STAGE_CAP_PAGES", 128))
 _kv_stream_stats = int(os.environ.get("EXL3_KV_STREAM_STATS", 0))
 _kv_stream_verify = os.environ.get("EXL3_KV_STREAM_VERIFY", "0") != "0"
 kv_verify_totals = {"calls": 0, "rows": 0, "mismatch": 0, "max_diff": 0.0}
@@ -21,16 +23,19 @@ BLOCK_TOKENS = 4
 
 # (device index, page shapes) -> staging tensors; one VRAM layer image for all streamed layers
 _staging = {}
+# (device index, per-page shapes) -> reusable compact staging slice pool (<= kv_stream_stage_cap_pages)
+_compact_staging = {}
 
 
 class KVStream:
 
-    def __init__(self, layer, device: torch.device):
+    def __init__(self, layer, device: torch.device, n_slots: int | None = None):
         self.layer = layer
         self.device = device
         num_pages = layer.qshape_k[0]
         self.num_blocks = num_pages * PAGE_SIZE // BLOCK_TOKENS
-        self.n_slots = kv_stream_slots
+        self.n_slots = kv_stream_slots if n_slots is None else int(n_slots)
+        self.compact_stage = os.environ.get("EXL3_KV_STREAM_COMPACT_STAGE", "1") != "0"
         ns = self.n_slots
         i32 = dict(dtype = torch.int, device = device)
         self.page_table = torch.full((self.num_blocks,), -1, **i32)
@@ -48,16 +53,25 @@ class KVStream:
         self.s_sk = torch.zeros((rows, layer.qshape_s[2]), dtype = torch.half, device = device)
         self.s_sv = torch.zeros((rows, layer.qshape_s[2]), dtype = torch.half, device = device)
 
-        key = (torch.device(device).index, tuple(layer.qshape_k), tuple(layer.qshape_v), tuple(layer.qshape_s))
-        st = _staging.get(key)
-        if st is None:
-            st = _staging[key] = (
-                torch.empty(layer.qshape_k, dtype = torch.int, device = device),
-                torch.empty(layer.qshape_v, dtype = torch.int, device = device),
-                torch.empty(layer.qshape_s, dtype = torch.half, device = device),
-                torch.empty(layer.qshape_s, dtype = torch.half, device = device),
-            )
-        self.staging = st
+        self._stage_key = (
+            torch.device(device).index,
+            tuple(layer.qshape_k[1:]),
+            tuple(layer.qshape_v[1:]),
+            tuple(layer.qshape_s[1:]),
+        )
+        if self.compact_stage:
+            self.staging = None
+        else:
+            key = (torch.device(device).index, tuple(layer.qshape_k), tuple(layer.qshape_v), tuple(layer.qshape_s))
+            st = _staging.get(key)
+            if st is None:
+                st = _staging[key] = (
+                    torch.empty(layer.qshape_k, dtype = torch.int, device = device),
+                    torch.empty(layer.qshape_v, dtype = torch.int, device = device),
+                    torch.empty(layer.qshape_s, dtype = torch.half, device = device),
+                    torch.empty(layer.qshape_s, dtype = torch.half, device = device),
+                )
+            self.staging = st
         self.calls = 0
         self.verify = _kv_stream_verify
 
@@ -130,3 +144,67 @@ class KVStream:
         if singles.numel():
             ext.kv_stage_pages(singles.to(self.device, non_blocking = True), self.host_tensors(), list(self.staging))
         return self.staging
+
+    def _get_compact_staging(self, n_pages: int):
+        cap = int(os.environ.get("EXL3_KV_STREAM_STAGE_CAP_PAGES", kv_stream_stage_cap_pages))
+        l = self.layer
+        n_pages = max(1, int(n_pages))
+        if n_pages <= cap:
+            cur = _compact_staging.get(self._stage_key)
+            if cur is None or cur[0].shape[0] < n_pages:
+                alloc_pages = min(cap, max(n_pages, min(cap, 64)))
+                cur = _compact_staging[self._stage_key] = (
+                    torch.empty((alloc_pages, *l.qshape_k[1:]), dtype = torch.int, device = self.device),
+                    torch.empty((alloc_pages, *l.qshape_v[1:]), dtype = torch.int, device = self.device),
+                    torch.empty((alloc_pages, *l.qshape_s[1:]), dtype = torch.half, device = self.device),
+                    torch.empty((alloc_pages, *l.qshape_s[1:]), dtype = torch.half, device = self.device),
+                )
+            return tuple(t[:n_pages] for t in cur)
+        return (
+            torch.empty((n_pages, *l.qshape_k[1:]), dtype = torch.int, device = self.device),
+            torch.empty((n_pages, *l.qshape_v[1:]), dtype = torch.int, device = self.device),
+            torch.empty((n_pages, *l.qshape_s[1:]), dtype = torch.half, device = self.device),
+            torch.empty((n_pages, *l.qshape_s[1:]), dtype = torch.half, device = self.device),
+        )
+
+    def stage_compact(self, block_table: torch.Tensor, cache_seqlens_cpu: torch.Tensor, seq: int):
+        """Copy only the job's unique active pages into a compact VRAM staging buffer via PCIe DMA,
+        returning (staging_tensors, remapped_block_table)."""
+        bt_cpu = block_table.cpu()
+        pages = []
+        for b in range(bt_cpu.shape[0]):
+            n_seq_p = min(-(-(int(cache_seqlens_cpu[b]) + seq) // PAGE_SIZE), bt_cpu.shape[1])
+            if n_seq_p > 0:
+                pages.append(bt_cpu[b, :n_seq_p])
+        if not pages:
+            st = self._get_compact_staging(1)
+            return st, torch.zeros_like(block_table, dtype = torch.int, device = self.device)
+
+        p = torch.unique(torch.cat(pages).int())
+        n_p = int(p.numel())
+        st = self._get_compact_staging(n_p)
+        host = self.host_tensors()
+
+        brk = torch.nonzero(p[1:] - p[:-1] != 1).flatten() + 1
+        starts = torch.cat([torch.zeros(1, dtype = torch.long), brk])
+        ends = torch.cat([brk, torch.tensor([n_p])])
+
+        d0 = 0
+        for s_idx, e_idx in zip(starts.tolist(), ends.tolist()):
+            p0 = int(p[s_idx].item())
+            p1 = int(p[e_idx - 1].item()) + 1
+            count = p1 - p0
+            run_t = torch.tensor([[0, count]], dtype = torch.int)
+            ext.kv_stage_runs(
+                run_t,
+                [h[p0:p1] for h in host],
+                [dst[d0 : d0 + count] for dst in st],
+            )
+            d0 += count
+
+        num_total_pages = self.layer.qshape_k[0]
+        remap = torch.zeros((num_total_pages,), dtype = torch.int, device = self.device)
+        remap[p.to(device = self.device, dtype = torch.long)] = torch.arange(n_p, dtype = torch.int, device = self.device)
+        bt_dev = block_table.to(device = self.device, dtype = torch.long).clamp(0, num_total_pages - 1)
+        bt_compact = remap[bt_dev].contiguous()
+        return st, bt_compact
