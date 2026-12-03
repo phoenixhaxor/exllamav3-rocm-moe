@@ -252,6 +252,7 @@ class BatchReconLayer:
         out_slab: torch.Tensor | None = None,  # (B * cmax, ho) fp32 view of the layer's slot
                                    # scratch: the down projection is written there unweighted and
                                    # nothing is accumulated here (exl3_moe_gather sums the slots)
+        ks: tuple | None = None,   # optional (Kg, Ku, Kd) bitwidth override for mixed-K streamed groups
     ):
         B = len(counts)
         assert B <= self.cap
@@ -260,6 +261,9 @@ class BatchReconLayer:
         dev = y_ext.device
         ku, nu, Ku = self.dims_u
         kd, nd, Kd = self.dims_d
+        Kg = self.dims_g[2] if self.gated else None
+        if ks is not None:
+            Kg, Ku, Kd = ks
 
         # One host->device copy per group: [ids | starts | counts | ptr_g | ptr_u | ptr_d]. The
         # source is a fresh pageable tensor: CUDA stages those immediately without waiting on
@@ -300,14 +304,13 @@ class BatchReconLayer:
             and (FUSED_BMM_MAX_M <= 0 or cmax <= FUSED_BMM_MAX_M)
             and (ku & 127) == 0 and (nu & 127) == 0 and (kd & 127) == 0 and (nd & 127) == 0
             and _fused_bmm_supported(Ku, self.cb_u)
-            and (not self.gated or _fused_bmm_supported(self.dims_g[2], self.cb_g))
+            and (not self.gated or _fused_bmm_supported(Kg, self.cb_g))
             and _fused_bmm_supported(Kd, self.cb_d)
         )
         if use_fused:
             xh = torch.empty_like(x)
             u = self._fused_linear(x, ptr_u, "u", ids_d, nu, Ku, self.cb_u, out_dtype = idt, xh = xh)
             if self.gated:
-                Kg = self.dims_g[2]
                 g = self._fused_linear(x, ptr_g, "g", ids_d, ng, Kg, self.cb_g, out_dtype = idt, xh = xh)
                 g2, u2 = g.view(B * cmax, ng), u.view(B * cmax, nu)
             else:
@@ -320,7 +323,6 @@ class BatchReconLayer:
             u = self._linear(x, Wu, "u", ids_d, nu, out_dtype = idt)
             del Wu
             if self.gated:
-                Kg = self.dims_g[2]
                 Wg = scratch1[:B * kg * ng].view(B, kg, ng)
                 self._recon(Wg, ptr_g, "g", ids_d, Kg, self.cb_g)
                 g = self._linear(x, Wg, "g", ids_d, ng, out_dtype = idt)

@@ -221,6 +221,8 @@ def test_host_mixed_bpw_stream_and_swap_guards():
         "proj_dims": {"g": (2560, 640, 3), "u": (2560, 640, 3), "d": (640, 2560, 3)},
     }]
     host.pinned = True
+    host.wslot_size = 32 << 20
+    host.layer_blocks = [[(0, 0), (0, exp_b_k3), (0, 2 * exp_b_k3), (0, 2 * exp_b_k3 + exp_b_k2)]]
     host.layer_expert_bytes = [[exp_b_k3, exp_b_k3, exp_b_k2, exp_b_k2]]
     host.layer_expert_k = [[(3, 3, 3), (3, 3, 3), (2, 2, 2), (2, 2, 2)]]
 
@@ -231,6 +233,12 @@ def test_host_mixed_bpw_stream_and_swap_guards():
     assert host.is_stream_compatible(0, 1) is True
     assert host.is_stream_compatible(0, 2) is False
     assert host.is_stream_compatible(0, 3) is False
+    assert host.is_prefill_streamable(0, 0) is True
+    assert host.is_prefill_streamable(0, 2) is True
+    assert host.is_prefill_streamable(0, 3) is True
+    host.pinned = False
+    assert host.is_prefill_streamable(0, 2) is False
+    host.pinned = True
 
     # Fake split module matching _plan_swap_candidates attributes
     def mk_slot():
@@ -327,3 +335,110 @@ def test_parse_overlay_paths_and_requant_helpers(tmp_path: Path):
         assert kfn("up_proj", 7) == "model.language_model.layers.0.mlp.experts.7.up_proj"
     finally:
         stc.close()
+
+
+@pytest.mark.skipif(not torch.cuda.is_available(), reason = "CUDA/ROCm required")
+def test_batch_recon_mixed_k2_swizzled_parity():
+    import torch.nn.functional as F
+    from exllamav3.modules.moe_batch_recon import BatchReconLayer
+    from exllamav3.modules.quant import LinearEXL3
+
+    dev = torch.device("cuda:0")
+    dim, inter, K = 256, 128, 2
+    g = torch.Generator(device = "cpu").manual_seed(42)
+
+    def rand_sign(n):
+        s = torch.randint(0, 2, (n,), generator = g, dtype = torch.int32)
+        return (1.0 - s.to(torch.float16) * 2.0).to(dev)
+
+    def swizzle(t):
+        tk, tn, ts = t.shape
+        return t.view(tk, tn // 8, 8, ts).permute(1, 0, 2, 3).contiguous()
+
+    mul1 = torch.tensor(0x83DCD12D, dtype = torch.uint32).view(torch.int32).to(dev)
+    experts = []
+    suh_g, svh_g, suh_u, svh_u, suh_d, svh_d = [], [], [], [], [], []
+    ptrs_g, ptrs_u, ptrs_d = [], [], []
+    keep_alive = []
+
+    for _ in range(2):
+        tg = torch.randint(-32768, 32768, (dim // 16, inter // 16, 16 * K), generator = g, dtype = torch.int16).to(dev)
+        tu = torch.randint(-32768, 32768, (dim // 16, inter // 16, 16 * K), generator = g, dtype = torch.int16).to(dev)
+        td = torch.randint(-32768, 32768, (inter // 16, dim // 16, 16 * K), generator = g, dtype = torch.int16).to(dev)
+        sg_in, sg_out = rand_sign(dim), rand_sign(inter)
+        su_in, su_out = rand_sign(dim), rand_sign(inter)
+        sd_in, sd_out = rand_sign(inter), rand_sign(dim)
+        suh_g.append(sg_in); svh_g.append(sg_out)
+        suh_u.append(su_in); svh_u.append(su_out)
+        suh_d.append(sd_in); svh_d.append(sd_out)
+
+        sw_g, sw_u, sw_d = swizzle(tg), swizzle(tu), swizzle(td)
+        keep_alive.extend([sw_g, sw_u, sw_d])
+        ptrs_g.append(sw_g.data_ptr())
+        ptrs_u.append(sw_u.data_ptr())
+        ptrs_d.append(sw_d.data_ptr())
+
+        lg = LinearEXL3(None, dim, inter, suh = sg_in, svh = sg_out, trellis = tg, mul1 = mul1)
+        lu = LinearEXL3(None, dim, inter, suh = su_in, svh = su_out, trellis = tu, mul1 = mul1)
+        ld = LinearEXL3(None, inter, dim, suh = sd_in, svh = sd_out, trellis = td, mul1 = mul1)
+        experts.append((lg, lu, ld))
+
+    layer = BatchReconLayer(
+        dims_g = (dim, inter, 3),
+        dims_u = (dim, inter, 3),
+        dims_d = (inter, dim, 3),
+        cb_g = (False, True),
+        cb_u = (False, True),
+        cb_d = (False, True),
+        activation = 0,
+        act_limit = 0.0,
+        device = dev,
+        scales = {"g": (suh_g, svh_g), "u": (suh_u, svh_u), "d": (suh_d, svh_d)},
+        swizzled = True,
+    )
+
+    rows = 12
+    y = (torch.randn((rows, dim), generator = g, dtype = torch.float16) * 0.2).to(dev)
+    y_ext = torch.zeros((rows + 1, dim), dtype = torch.float16, device = dev)
+    y_ext[:rows] = y
+    out_ext = torch.zeros((rows + 1, dim), dtype = torch.float32, device = dev)
+
+    tok_0 = torch.tensor([0, 1, 2, 3, 4, 5], dtype = torch.long, device = dev)
+    tok_1 = torch.tensor([4, 5, 6, 7, 8, 9, 10, 11], dtype = torch.long, device = dev)
+    w_0 = torch.linspace(0.2, 0.7, 6, dtype = torch.float16, device = dev)
+    w_1 = torch.linspace(0.3, 0.8, 8, dtype = torch.float16, device = dev)
+    tok_ext = torch.cat([tok_0, tok_1, torch.tensor([rows], dtype = torch.long, device = dev)])
+    w_ext = torch.cat([w_0, w_1, torch.tensor([0.0], dtype = torch.float16, device = dev)])
+
+    layer.run_group(
+        y_ext,
+        out_ext,
+        tok_ext,
+        w_ext,
+        ids = [0, 1],
+        starts = [0, 6],
+        counts = [6, 8],
+        ptrs = (ptrs_g, ptrs_u, ptrs_d),
+        ks = (2, 2, 2),
+    )
+    torch.cuda.synchronize()
+
+    ref = torch.zeros((rows, dim), dtype = torch.float32, device = dev)
+    for idx, tok, w in [(0, tok_0, w_0), (1, tok_1, w_1)]:
+        lg, lu, ld = experts[idx]
+        xi = y.index_select(0, tok).contiguous()
+        hg = lg.forward(xi, {"reconstruct": True}, out_dtype = torch.half)
+        hu = lu.forward(xi, {"reconstruct": True}, out_dtype = torch.half)
+        h = (F.silu(hg) * hu).to(torch.float16).contiguous()
+        out_e = ld.forward(h, {"reconstruct": True}, out_dtype = torch.float32)
+        ref.index_add_(0, tok, out_e * w.unsqueeze(1).float())
+
+    got = out_ext[:rows]
+    cos = F.cosine_similarity(got.flatten(), ref.flatten(), dim = 0).item()
+    rel_l2 = ((got - ref).norm() / ref.norm().clamp_min(1e-6)).item()
+    assert cos > 0.9999, f"cos={cos}"
+    assert rel_l2 < 5e-3, f"rel_l2={rel_l2}"
+    assert torch.allclose(got, ref, atol = 0.5, rtol = 5e-2), (
+        f"max_diff={(got - ref).abs().max().item()}"
+    )
+
