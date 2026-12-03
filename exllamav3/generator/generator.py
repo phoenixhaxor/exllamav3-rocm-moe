@@ -19,6 +19,9 @@ _presample_enable = os.environ.get("EXL3_PRESAMPLE", "1") != "0"
 _adapt_window_enable = os.environ.get("EXL3_ADAPT_WINDOW", "0") == "1"   # off: +4% prose, -3% code
 _swap_midstream = os.environ.get("EXL3_MOE_CPU_SWAP_MIDSTREAM", "1") != "0"
 _mtp_coupled = os.environ.get("EXL3_MTP_COUPLED", "1") != "0"
+_mtp_coupled_conf = os.environ.get("EXL3_MTP_COUPLED_CONF", "0") != "0"
+_mtp_conf_target = float(os.environ.get("EXL3_MTP_CONF_TARGET", "0.45"))
+_mtp_conf_bin = float(os.environ.get("EXL3_MTP_CONF_BIN", "0.25"))
 # Stall watchdog: a single iterate() that runs longer than this many seconds dumps every thread's stack to stderr and
 # ends the process (a supervisor restarts it). A hung GPU <-> CPU-expert handoff otherwise leaves the server spinning
 # in a device synchronize forever while its health endpoint still reports healthy. 0 disables
@@ -349,8 +352,11 @@ class Generator:
         # leaving the calibrator inert
         self.draft_calibrator = None
         self._draft_conf_round = None
-        if self.dynamic_draft and self.draft_model is not None:
-            self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
+        if (self.dynamic_draft or (self.mtp_draft and _mtp_coupled_conf)) and self.draft_model is not None:
+            if self.mtp_draft and _mtp_coupled_conf:
+                self.draft_calibrator = DraftConfidenceCalibrator(_mtp_conf_target, bin_width = _mtp_conf_bin)
+            else:
+                self.draft_calibrator = DraftConfidenceCalibrator(draft_confidence)
 
         # Throughput-optimal verification window for block (DFlash) drafters, unless the confidence
         # calibrator already manages the window
@@ -976,7 +982,7 @@ class Generator:
         # Greedy sample batched draft tokens. As in iterate_draftmodel_gen, drafting stops once
         # every row's running product of estimated conditional acceptance probabilities falls
         # below the confidence target, keeping the first low-confidence token as the label probe
-        cal = self.draft_calibrator
+        cal = self.draft_calibrator if (not _mtp_coupled_conf or batch_size == 1) else None
         conf_cols = []
         reach = None
 
@@ -986,7 +992,7 @@ class Generator:
         # untouched, so the output distribution is exact; the draft just agrees with them far more often under
         # temperature sampling than a greedy draft does
         couple = None
-        if _mtp_coupled and batch_size == 1 and cal is None:
+        if _mtp_coupled and batch_size == 1 and (cal is None or _mtp_coupled_conf):
             couple = next(job for job in self.active_jobs if job.is_prefill_done())
             if couple.can_presample_window():
                 couple.coupled_base = couple.rng.randint(0, (1<<32) - 1)
@@ -995,7 +1001,7 @@ class Generator:
 
         emb_mod = self.model.modules[0] if not self.model.loaded_tp else None
         gpu_draft_loop = (
-            cal is None
+            (cal is None or _mtp_coupled_conf)
             and emb_mod is not None
             and getattr(emb_mod, "device", None) is not None
             and emb_mod.device.type == "cuda"
@@ -1049,11 +1055,11 @@ class Generator:
                     break
 
         if gpu_draft_loop:
-            self.draft_ids_pinned[:batch_size, :window].copy_(draft_ids_gpu)
+            self.draft_ids_pinned[:batch_size, :window].copy_(draft_ids_gpu[:, :window])
 
         if conf_cols and len(conf_cols) == window:
             self._draft_conf_round = {
-                "ids": self.draft_ids_pinned[:batch_size, :window],
+                "ids": self.draft_ids_pinned[:batch_size, :window].clone(),
                 "conf": torch.cat(conf_cols, dim = 1),
                 "window": window,
             }

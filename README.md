@@ -53,6 +53,41 @@ and costs no expert slots.
 
 A Q4 cache for the MTP layer saves almost nothing (one attention layer) and did not help acceptance.
 
+### Compact `KVStream` Staging, GPU-Pinned & Coupled-Confidence MTP, and Opt-in BasinKV (2026-12-03)
+
+Targeted zero-precision-loss memory and speculative-decoding optimizations for `Qwen3.8-Flash-Next` (`512K Q8 KV`, `T=2` looped `64` effective layers, `max_batch_size: 5`), plus an engine-agnostic benchmark and roofline toolkit:
+
+- **Compact On-Demand `KVStream` Staging (`exllamav3/cache/kv_stream.py`, `EXL3_KV_STREAM_COMPACT_STAGE=1`, `EXL3_KV_STREAM_SLOTS`):** Replaces the permanent `544 MiB` full-512K staging slab with an on-demand compact staging buffer (`EXL3_KV_STREAM_STAGE_CAP_PAGES=128`, `~34 MiB` retained) feeding `ext.kv_stage_runs` via contiguous slices and remapping compact block tables, alongside slot-pool tuning (`4608` for `bd=0`, `5184` for 5-slot `EXL3_MTP_BATCH_DRAFTS=1`). Frees **`~768–787 MiB`** of VRAM at 100% Q8 precision with **`0` mismatches across `754,485` rows (`max_diff=0.0`)** under `EXL3_KV_STREAM_VERIFY=1`.
+- **GPU-Pinned MTP Experts (`EXL3_MOE_CPU_SPLIT_SKIP_MTP=1`, `exllamav3/modules/block_sparse_mlp_cpu.py`):** Reinvests `~0.65 GiB` of the reclaimed VRAM headroom to keep all `512` experts of `mtp.layers.0.mlp` on GPU instead of spawning a second 16-thread CPU MoE worker process (`c1` `+5.7%`, `64K` greedy decode `+10.2%`).
+- **Batched GPU-MTP Drafting (`EXL3_MTP_BATCH_MIN=3`, `EXL3_MTP_BATCH_DRAFTS=1`):** With `mtp.layers.0` resident on GPU, drafting 1 token per stream in multi-user batches (`3–5` active requests) lifts `c4` aggregate throughput by **`+25.2%`** (`58.72 -> 73.50 tok/s`, `73%–93%` batch draft acceptance; paired with `EXL3_KV_STREAM_SLOTS=5184` for overflow-free 5-slot safety).
+- **Lossless Gumbel-Coupled Confidence-Calibrated MTP (`EXL3_MTP_COUPLED_CONF=1`, `qwen4_exp_mtp.py`, `generator.py`):** Exports sampled-token `log_p` (`chosen - logsumexp`) alongside Gumbel-coupled sampling (`EXL3_MTP_COUPLED=1`) inside `gpu_draft_loop` and drives `DraftConfidenceCalibrator` (`EXL3_MTP_CONF_TARGET=0.45`, `EXL3_MTP_CONF_BIN=0.25`, fixing `draft_ids_gpu[:, :window]` slicing on early cut and keeping batch `> 1` unthrottled). Cuts low-confidence prose drafts early (**`+23.3%–24.4%`** on narrative prompts) while keeping high-acceptance code (`55–56 tok/s`) and `64K` greedy decode (`69.02 tok/s`) untouched — 100% mathematically lossless.
+- **Opt-in BasinKV Sparse Q8 Offloading (`EXL3_BASIN_KV=1`, `exllamav3/cache/basin.py`, default `0`):** Training-free Quest-style INT8 block scoring (`alpha=0.25` shrunk-box partial-RoPE scoring) + strict 1-hop successor co-fetch for non-QSA full-attention models (`9/9` CPU unit tests in `tests/test_basin_kv.py`).
+- **Hill-Climb Benchmark & CPU-MoE Roofline Toolkit (`tests/hillclimb/`):** Includes `bench_tabby.py` (read-only TabbyAPI/OpenAI harness using server `usage` token counts, fixed 6-prompt panel, cold prefill, `--long` 3-needle retrieval, and `rocm-smi` VRAM peak polling), `ceiling_cpu_moe.py` (hybrid GPU + CPU DDR5 + Looped + QSA + MTP roofline calculator), `flashnext_7900xtx_profile.json`, and `tabby_readonly_config.example.json` (adapted with MIT attribution from `sybil-solutions/inference-optimisation-skill`).
+
+**Opt-in production tuning flags (on top of `T=2` Looped + `EXL3_KV_STREAM=1`, `305 W` power cap):**
+
+```bash
+export EXL3_KV_STREAM_COMPACT_STAGE=1
+export EXL3_KV_STREAM_SLOTS=5184       # 5-slot overflow-free ceiling for bd=1 (5 * 2 * 514 = 5,140 <= 5,184)
+export EXL3_MOE_CPU_SPLIT_SKIP_MTP=1
+export EXL3_MTP_BATCH_MIN=3
+export EXL3_MTP_BATCH_DRAFTS=1
+export EXL3_MTP_COUPLED_CONF=1
+```
+
+**Isolated 8-Run Hill-Climb (`Qwen3.8-Flash-Next` 3.05 bpw YaRN x2, `T=2` Looped, `512K Q8`, `split=376`, `enable_thinking=false`, `temp=0.6`, `305 W`):**
+
+| Run | Configuration | `c1` Decode | `c4` Agg. | Prefill `4K / 32K / 64K` | `64K` Decode + Needle | Peak VRAM | Verdict |
+|---|---|---:|---:|---|---:|---:|---|
+| `baseline-loop2-split376-k3` | `cpu-mtp`, `k=3`, `t=12`, `bd=0` | `48.00` | `57.07` | `501.5 / 1,076.5 / 1,177.4` | `61.03` (`3/3`) | `22.71 GiB` | Baseline |
+| `exp1-skip-mtp-cpu-k3` | `+ SKIP_MTP=1` | `50.74` | `58.72` | `538.8 / 1,080.9 / 1,182.4` | `67.28` (`3/3`) | `23.36 GiB` | Keep |
+| `exp2-skip-mtp-k2` | `gpu-mtp`, `k=2`, `t=12` | `48.50` | `55.40` | `507.7 / 1,079.5 / 1,180.1` | `61.21` (`3/3`) | `23.37 GiB` | Reject (`k=3` better) |
+| `exp3-skip-mtp-k3-t16` | `gpu-mtp`, `k=3`, `t=16` | `50.02` | `52.34` | `596.2 / 1,119.0 / 1,178.7` | `65.92` (`3/3`) | `23.37 GiB` | Reject (`c4` `-10.9%`) |
+| `exp4-skip-mtp-k4-t12` | `gpu-mtp`, `k=4`, `t=12` | `45.13` | `51.44` | `509.3 / 1,077.2 / 1,180.1` | `58.93` (`3/3`) | `23.34 GiB` | Reject (`k=4` prose drop) |
+| `exp5-skip-mtp-k3-bd1` | `+ BATCH_DRAFTS=1` | `50.64` | `73.50` | **`593.4` / `1,126.5`** / `1,179.7` | `67.41` (`3/3`) | `23.32 GiB` | Keep (`c4` `+25.2%`) |
+| **`exp6-coupled-conf-bd1`** | **`+ COUPLED_CONF=1` (`t=12`)** | **`52.08`** | **`74.23`** | `560.3 / 1,079.3 / 1,177.6` | **`69.02` (`3/3`)** | **`23.31 GiB`** | **Winner (`+8.5% c1`, `+30.1% c4`, `+13.1% 64K`)** |
+| `exp7-coupled-conf-bd1-t8` | `COUPLED_CONF=1`, `t=8` (1 CCD) | `48.47` | **`76.66`** | **`622.7`** / `1,126.0 / 1,179.1` | `61.83` (`3/3`) | `23.31 GiB` | Trade-off (`c4` max, `c1` `-6.9%`) |
+
 ### Looped Transformer Adapter (`qwen4_exp`, `EXL3_LOOP_ADAPTER`, 2026-12-02)
 
 Adds opt-in runtime execution of frozen-base Looped Transformer Adapters (such as [`alesha-pro/Looped-Qwen3.8-Flash-Next`](https://huggingface.co/alesha-pro/Looped-Qwen3.8-Flash-Next), MIT, `gated_workspace` 4-stream recurrence) on `Qwen3.8-Flash-Next` (`qwen4_exp`) without modifying base EXL3 weights. When `EXL3_LOOP_ADAPTER` is unset/empty or `EXL3_LOOP_PASSES=1`, the engine executes the stock 48-layer forward path with zero extra VRAM or runtime cost.

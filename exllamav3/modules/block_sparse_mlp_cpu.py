@@ -556,6 +556,8 @@ class BlockSparseMLP_CPU:
         # that slice. infer_params.moe_cpu_split is authoritative (the EXL3_MOE_CPU_SPLIT env
         # is its construction-time default)
         split_k = int(getattr(ip, "moe_cpu_split", 0))
+        if split_k and os.environ.get("EXL3_MOE_CPU_SPLIT_SKIP_MTP", "0") != "0" and self.key.startswith("mtp."):
+            split_k = 0
         if split_k:
             assert not getattr(ip, "moe_cpu_offload", 0) and not getattr(ip, "draft_moe_cpu_offload", 0), \
                 "moe_cpu_split and moe_cpu_offload are mutually exclusive: the split offloads " \
