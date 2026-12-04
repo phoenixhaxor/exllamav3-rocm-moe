@@ -37,7 +37,7 @@ from exllamav3.conversion.ngram import (
     quantize_rows,
 )
 from exllamav3.ext import exllamav3_ext as ext
-from exllamav3.modules.quant.exl3_lib.ngram_codec import ROW_DIM, words_per_row
+from exllamav3.modules.quant.exl3_lib.ngram_codec import ROW_DIM, ring_dim, words_per_row
 from exllamav3.util.progress import ProgressBar
 
 
@@ -56,6 +56,7 @@ def inspect_ngram_layout(src_path: str) -> dict:
         shard_keys.sort(key = lambda k: int(k.rsplit(".shard_", 1)[1].split(".")[0]))
         prefix = shard_keys[0].rsplit(".shard_", 1)[0]
         shard_rows = int(header[shard_keys[0]]["shape"][0])
+        src_words = int(header[shard_keys[0]]["shape"][1])
         num_rows = sum(int(header[k]["shape"][0]) for k in shard_keys)
     else:
         single_keys = [k for k in header if k.endswith(".trellis")]
@@ -63,10 +64,14 @@ def inspect_ngram_layout(src_path: str) -> dict:
             raise ValueError(f"Expected 1 .trellis tensor in {src_path}, found {len(single_keys)}")
         prefix = single_keys[0].rsplit(".trellis", 1)[0]
         num_rows = int(header[single_keys[0]]["shape"][0])
+        src_words = int(header[single_keys[0]]["shape"][1])
         shard_rows = int(meta.get("shard_rows", num_rows))
+
+    row_dim = int(meta.get("row_dim") or ring_dim(src_words, src_k))
 
     return {
         "src_K": src_k,
+        "row_dim": row_dim,
         "prefix": prefix,
         "num_rows": num_rows,
         "shard_rows": shard_rows,
@@ -115,9 +120,10 @@ def main():
 
     info = inspect_ngram_layout(args.src)
     src_k = info["src_K"]
+    row_dim = info["row_dim"]
     total_rows = info["num_rows"] if args.limit_rows is None else min(args.limit_rows, info["num_rows"])
-    target_wpr = words_per_row(args.bits)
-    src_wpr = words_per_row(src_k)
+    target_wpr = words_per_row(args.bits, row_dim)
+    src_wpr = words_per_row(src_k, row_dim)
     proj_bytes = total_rows * target_wpr * 2
     saved_bytes = info["src_bytes"] - proj_bytes
     cache_gain_pct = (src_wpr / target_wpr - 1.0) * 100.0
@@ -173,7 +179,7 @@ def main():
                 "source_K": str(src_k),
                 "codebook": "mul1",
                 "codebook_scale": cs_desc,
-                "row_dim": str(ROW_DIM),
+                "row_dim": str(row_dim),
                 "rows": str(total_rows),
                 "shard_rows": str(shard_rows),
                 "source": os.path.basename(args.src),
@@ -204,7 +210,7 @@ def main():
                     idx_d = torch.arange(lo, hi, dtype = torch.int64, device = dev)
                     heads_d = (torch.searchsorted(head_offsets_d, idx_d, right = True) - 1) \
                         .clamp(0, num_heads - 1).to(torch.int32)
-                    rows_src = torch.empty((n, ROW_DIM), dtype = torch.half, device = dev)
+                    rows_src = torch.empty((n, row_dim), dtype = torch.half, device = dev)
                     ext.ngram_dequant(packed_d, src_k, heads_d, head_bias_d, rows_src)
                     packed_out, deq = quantize_rows(
                         rows_src, head_bias_d[heads_d], args.bits, cs = args.cs, cs_search = args.cs_search,
@@ -221,7 +227,7 @@ def main():
         processed = total_rows - start_row
         rfn = math.sqrt(acc_err_sq / acc_src_sq) if acc_src_sq > 0 else 0.0
         out_bytes = os.path.getsize(args.out)
-        w_rate = processed * ROW_DIM / max(elapsed, 1e-9) / 1e6
+        w_rate = processed * row_dim / max(elapsed, 1e-9) / 1e6
         print(f" -- done: {processed:,} rows in {elapsed:.1f}s ({w_rate:.1f}M weights/s), "
               f"rfn_vs_K{src_k}={rfn:.5f}, size={out_bytes / 1e9:.2f} GB -> {args.out}")
     finally:

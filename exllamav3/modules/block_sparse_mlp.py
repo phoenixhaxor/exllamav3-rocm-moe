@@ -44,7 +44,7 @@ FUSED_ROWS_WIDE = int(os.environ.get("EXL3_MOE_FUSED_ROWS_WIDE", 256))
 # Deterministic (slot + gather) accumulation for the fused kernel's outputs; EXL3_MOE_FUSED_DET=0
 # restores the atomic adds
 FUSED_DET = os.environ.get("EXL3_MOE_FUSED_DET", "1") != "0"
-MAX_BSZN = 8  # must match MAX_BSZN in exllamav3_ext/libtorch/blocksparse_mlp.h
+MAX_BSZN = 16  # must match MAX_BSZN in exllamav3_ext/libtorch/mlp.h and blocksparse_mlp.h
 
 @dataclass
 class FusedBuffers:
@@ -578,7 +578,7 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # graph loop's TEMP_ROWS_GRAPH requirement is larger, sharing the one cache entry per name
         # (g_tensor_cache is exact-shape-keyed and never evicts -- growing a differently-shaped
         # second entry under the same name would silently double memory forever)
-        bszn_rows = MAX_BSZN * numex
+        bszn_rows = min(MAX_BSZN * numex, 256)
 
         temp_hidden = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, bszn_rows), Hi), torch.half, "moe1_temp_hidden")
         temp_interm = g_tensor_cache.get(device, (max(TEMP_ROWS_GRAPH * 2, 2 * bszn_rows), I), self.interm_dtype, "moe1_temp_interm")
@@ -1085,7 +1085,10 @@ class BlockSparseMLP(BlockSparseMLP_CPU, Module):
         # f_threshold-1 instead of MAX_BSZN). Expert-range shards (CPU split, TP) are masked
         # inside the kernel (out-of-range picks contribute exact zeros). Shared experts run
         # through BC_GatedMLP's own multi-row graph ahead of the kernel (see mlp.py)
-        bszn_eligible = _bszn_enable and self.bc is not None and bsz <= MAX_BSZN and not (has_shared_lora and self.bc_sh_exp)
+        bszn_eligible = (
+            _bszn_enable and self.bc is not None and bsz <= MAX_BSZN and
+            bsz * self.num_experts_per_tok <= 256 and not (has_shared_lora and self.bc_sh_exp)
+        )
 
         # Routing
         if self.router_pre_norm:

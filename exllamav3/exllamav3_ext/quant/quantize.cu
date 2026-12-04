@@ -36,6 +36,14 @@ static const std::array<fp_quantize_tiles_kernel, 8> quantize_tiles_kernel_insta
 };
 #undef __
 
+// 128-length rows (Qwen4 n-gram embedding vectors), mul1 codebook only
+#define __(i) quantize_tiles_kernel_k##i##_cb2_l128()
+static const std::array<fp_quantize_tiles_kernel, 8> quantize_tiles_kernel_instances_l128
+{
+    __(1), __(2), __(3), __(4), __(5), __(6), __(7), __(8)
+};
+#undef __
+
 // Keep original instances for architectures outside the sm_120 tuning target.
 #define __(i, cb) quantize_tiles_kernel_k##i##_cb##cb(true)
 static const std::array<fp_quantize_tiles_kernel, 24> quantize_tiles_optimized_instances
@@ -49,6 +57,14 @@ static const std::array<fp_quantize_tiles_kernel, 24> quantize_tiles_optimized_i
 // 160-length rows (n-gram embedding vectors), mul1 codebook only
 #define __(i) quantize_tiles_kernel_k##i##_cb2_l160(true)
 static const std::array<fp_quantize_tiles_kernel, 8> quantize_tiles_optimized_instances_l160
+{
+    __(1), __(2), __(3), __(4), __(5), __(6), __(7), __(8)
+};
+#undef __
+
+// 128-length rows (Qwen4 n-gram embedding vectors), mul1 codebook only
+#define __(i) quantize_tiles_kernel_k##i##_cb2_l128(true)
+static const std::array<fp_quantize_tiles_kernel, 8> quantize_tiles_optimized_instances_l128
 {
     __(1), __(2), __(3), __(4), __(5), __(6), __(7), __(8)
 };
@@ -134,7 +150,9 @@ static QtLaunch qt_launch(int device, int K, int cb, int L)
     const int shmem = cost_arrays * edges * sizeof(half) + L * sizeof(half) + 64 + 128;
     const auto& instances = optimized ? quantize_tiles_optimized_instances : quantize_tiles_kernel_instances;
     const auto& instances_l160 = optimized ? quantize_tiles_optimized_instances_l160 : quantize_tiles_kernel_instances_l160;
-    auto kernel = L == 256 ? instances[K - 1 + 8 * cb] : instances_l160[K - 1];
+    const auto& instances_l128 = optimized ? quantize_tiles_optimized_instances_l128 : quantize_tiles_kernel_instances_l128;
+    auto kernel = L == 256 ? instances[K - 1 + 8 * cb]
+                : (L == 160 ? instances_l160[K - 1] : instances_l128[K - 1]);
     cuda_check(cudaFuncSetAttribute((const void*) kernel, cudaFuncAttributeMaxDynamicSharedMemorySize, shmem));
     cudaFuncAttributes attr;
     cuda_check(cudaFuncGetAttributes(&attr, (const void*) kernel));
@@ -149,7 +167,7 @@ std::tuple<bool, int64_t> quantize_tiles_scratch(int device, int K, bool mcg, bo
 {
     const c10::cuda::CUDAGuard device_guard(device);
     TORCH_CHECK(K >= 1 && K <= 8, "quantize_tiles_scratch: K must be 1..8");
-    TORCH_CHECK(L == 256 || (L == 160 && mul1), "quantize_tiles_scratch: length 160 requires the mul1 codebook");
+    TORCH_CHECK(L == 256 || ((L == 160 || L == 128) && mul1), "quantize_tiles_scratch: length 128/160 requires the mul1 codebook");
     auto launch = qt_launch(device, K, mul1 ? 2 : mcg ? 1 : 0, L);
     return {launch.optimized, (int64_t) launch.blocks_per_sm * DevCtx::instance().get_num_sms(device)};
 }
@@ -172,7 +190,7 @@ void quantize_tiles
 
     TORCH_CHECK_DIM(input_tiles, 2);
     const int L = input_tiles.size(1);
-    TORCH_CHECK(L == 256 || L == 160, "quantize_tiles tile length must be 256 or 160");
+    TORCH_CHECK(L == 256 || L == 160 || L == 128, "quantize_tiles tile length must be 256, 160, or 128");
     TORCH_CHECK_SHAPES_FULL(input_tiles, output_indices);
     TORCH_CHECK_SHAPES_FULL(input_tiles, output_tiles);
     TORCH_CHECK_DTYPE(input_tiles, kFloat);
@@ -196,7 +214,7 @@ void quantize_tiles
     int cb = 0;
     if (mcg) cb = 1;
     if (mul1) cb = 2;
-    TORCH_CHECK(L == 256 || cb == 2, "quantize_tiles length 160 requires the mul1 codebook");
+    TORCH_CHECK(L == 256 || cb == 2, "quantize_tiles length 128/160 requires the mul1 codebook");
     const auto launch = qt_launch(device, K, cb, L);
     const bool optimized = launch.optimized;
     const auto kernel = launch.kernel;

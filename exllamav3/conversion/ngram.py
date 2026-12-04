@@ -28,7 +28,7 @@ import torch
 
 from ..modules.quant.exl3_lib.quantize import quantize_tiles
 from ..modules.quant.exl3_lib.ngram_codec import (  # noqa: F401  (re-exported)
-    ROW_DIM, MUL1, words_per_row, mul1_codebook, pack_rows, unpack_rows, dequant_rows,
+    ROW_DIM, MUL1, words_per_row, ring_dim, mul1_codebook, pack_rows, unpack_rows, dequant_rows,
 )
 
 NGRAM_FORMAT_VERSION = 1
@@ -217,7 +217,9 @@ class NgramSource:
         with safe_open(self.shard_files[0], framework = "pt") as f:
             shape = f.get_slice(self.shard_keys[0]).get_shape()
         self.rows_per_shard = shape[0]
-        assert shape[1] == ROW_DIM
+        self.row_dim = int(shape[1])
+        assert self.row_dim in (128, 160, 256) and self.row_dim % 16 == 0, \
+            f"unexpected n-gram row width {self.row_dim}"
         self.num_rows = self.rows_per_shard * num_shards
 
         def load_aux(suffix):
@@ -270,14 +272,14 @@ def read_table_tensor(path: str, name: str, dtype: torch.dtype) -> torch.Tensor 
 
 
 def compute_head_bias(source: NgramSource, device, rows_per_head: int = 131072, verbose: bool = False) -> torch.Tensor:
-    """Per-head channel mean over sampled stripes, returned as (num_heads, 160) float16."""
-    bias = torch.zeros(source.num_heads, ROW_DIM, dtype = torch.float64)
+    """Per-head channel mean over sampled stripes, returned as (num_heads, row_dim) float16."""
+    bias = torch.zeros(source.num_heads, source.row_dim, dtype = torch.float64)
     stripe = 8192
     for h in range(source.num_heads):
         off = source.head_offsets[h].item()
         size = source.head_vocab_sizes[h].item()
         num_stripes = max(1, rows_per_head // stripe)
-        acc = torch.zeros(ROW_DIM, dtype = torch.float64, device = device)
+        acc = torch.zeros(source.row_dim, dtype = torch.float64, device = device)
         n = 0
         for j in range(num_stripes):
             lo = off + (size - stripe) * j // max(1, num_stripes - 1)
@@ -321,7 +323,7 @@ def quantize_ngram_table(
     if cs_search > 1:
         cs_desc += f" x{cs_search} search"
     if verbose:
-        print(f" -- source table: {source.num_rows} rows x {ROW_DIM} in {len(source.shard_files)} shards, "
+        print(f" -- source table: {source.num_rows} rows x {source.row_dim} in {len(source.shard_files)} shards, "
               f"quantizing {total_rows} rows at K = {K} (cs = {cs_desc}) on devices {devices}")
 
     # On resume, reuse the interrupted run's bias vectors (already in the partial file) so all rows
@@ -342,7 +344,7 @@ def quantize_ngram_table(
     while r0 < total_rows:
         r1 = min(r0 + shard_rows, total_rows)
         stream_tensors.append(
-            (f"{source.prefix}.shard_{len(stream_tensors)}.trellis", (r1 - r0, words_per_row(K))))
+            (f"{source.prefix}.shard_{len(stream_tensors)}.trellis", (r1 - r0, words_per_row(K, source.row_dim))))
         r0 = r1
 
     writer = StreamingSafetensorsWriter(
@@ -361,7 +363,7 @@ def quantize_ngram_table(
             "K": str(K),
             "codebook": "mul1",
             "codebook_scale": cs_desc,  # informational only; the chosen cs is folded into row scales
-            "row_dim": str(ROW_DIM),
+            "row_dim": str(source.row_dim),
             "rows": str(total_rows),
             "shard_rows": str(shard_rows),
             "source": os.path.abspath(model_dir),
@@ -454,7 +456,7 @@ def quantize_ngram_table(
     }
     if verbose:
         print(f" -- done: {processed} rows in {elapsed:.0f} s "
-              f"({processed * ROW_DIM / max(elapsed, 1e-9) / 1e6:.1f}M weights/s), "
+              f"({processed * source.row_dim / max(elapsed, 1e-9) / 1e6:.1f}M weights/s), "
               f"rfn {rfn:.5f}{' (resumed portion)' if start_row else ''}, "
               f"{stats['bytes'] / 1024**3:.2f} GB -> {out_path}")
         for d in devices:
@@ -516,7 +518,8 @@ class NgramTableReader:
         else:
             info0 = header[resolve("ngram_embedding.trellis")]
             self.num_rows, self.row_words = info0["shape"]
-        assert self.row_words == words_per_row(self.K)
+        self.row_dim = int(self.metadata.get("row_dim") or ring_dim(self.row_words, self.K))
+        assert self.row_words == words_per_row(self.K, self.row_dim)
         self.row_bytes = self.row_words * 2
         self.trellis_offset = self.data_base + info0["data_offsets"][0]
         self.fd = os.open(path, os.O_RDONLY)
