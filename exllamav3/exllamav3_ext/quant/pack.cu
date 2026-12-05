@@ -15,45 +15,42 @@ void pack_trellis_kernel
 )
 {
     constexpr int packed_size = 256 * K / 16;
-    __shared__ uint16_t s_unpacked[256];
-    __shared__ uint16_t s_packed[packed_size];
+    __shared__ uint32_t s_unpacked[256];
+    alignas(16) __shared__ uint16_t s_packed[packed_size];
 
     int t = threadIdx.x;
     g_packed += (gridDim.x * blockIdx.y + blockIdx.x) * packed_size;
     g_unpacked += (gridDim.x * blockIdx.y + blockIdx.x) * 256;
 
-    ((uint32_t*) s_unpacked)[t] = ((uint32_t*) g_unpacked)[t];
+    // Unpack 256 uint16 symbols into 32-bit LDS slots to avoid 16-bit LDS aliasing/unroll
+    // miscompiles on AMDGPU and let each thread compute one packed 16-bit word independently.
+    constexpr uint32_t mask = (1u << K) - 1u;
+    uint32_t pair = ((const uint32_t*) g_unpacked)[t];
+    s_unpacked[2 * t]     = pair & mask;
+    s_unpacked[2 * t + 1] = (pair >> 16) & mask;
     __syncthreads();
 
-    // 16 spans of 16 weights to guarantee alignment for any K
-    const int spans = 16;
-    const int len = 256 / spans;
-    if (t < spans)
+    if (t < packed_size)
     {
-        int i = len * t;
-        int j = K * t;
-        int k = 32;
-        uint32_t buf = 0;
-        for (int n = 0; n < len; ++n)
+        int bit_lo = t * 16;
+        int bit_hi = bit_lo + 16;
+        int i_start = bit_lo / K;
+        int i_end = (bit_hi - 1) / K;
+        uint32_t acc = 0;
+        for (int i = i_start; i <= i_end; ++i)
         {
-            uint32_t v = (uint32_t) s_unpacked[i];
-            v &= ((1 << K) - 1);
-            k -= K;
-            buf |= (v << k);
-            if (k <= 16)
-            {
-                s_packed[j] = (uint16_t) (buf >> 16);
-                buf <<= 16;
-                k += 16;
-                j++;
-            }
-            i++;
+            int sym_hi = (i + 1) * K;
+            int shift = bit_hi - sym_hi;
+            uint32_t v = s_unpacked[i];
+            if (shift >= 0) acc |= (v << shift);
+            else            acc |= (v >> (-shift));
         }
+        s_packed[t] = (uint16_t) (acc & 0xffffu);
     }
     __syncthreads();
 
     if (t < packed_size / 2)
-        ((uint32_t*) g_packed)[t] = SWAP16(((uint32_t*) s_packed)[t]);;
+        ((uint32_t*) g_packed)[t] = SWAP16(((uint32_t*) s_packed)[t]);
 }
 
 #define __(i) pack_trellis_kernel<i>
