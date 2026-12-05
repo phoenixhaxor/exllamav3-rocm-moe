@@ -801,3 +801,258 @@ def test_thinking_state_and_disjoint_t1_hashes():
 
     assert h1a == h1b
     assert h1a.isdisjoint(h2)
+
+
+def _ref_rms_match_per_stream(src: torch.Tensor, ref: torch.Tensor, hc_count: int, eps: float = 1e-6) -> torch.Tensor:
+    s4 = src.float().reshape(*src.shape[:-1], hc_count, -1)
+    r4 = ref.float().reshape(*ref.shape[:-1], hc_count, -1)
+    s_rms = torch.sqrt(torch.mean(s4 * s4, dim = -1, keepdim = True) + eps)
+    r_rms = torch.sqrt(torch.mean(r4 * r4, dim = -1, keepdim = True) + eps)
+    return (s4 * (r_rms / s_rms)).reshape_as(src)
+
+
+def _build_v4_sparse_ckpt(
+    *,
+    hidden: int = 32,
+    hc_count: int = 4,
+    core_start: int = 12,
+    core_end: int = 20,
+    mixer_layers: tuple[int, ...] = (15, 19),
+    rank: int = 8,
+    n_slots: int = 7,
+    zero_loras: bool = True,
+    canonical_v4: bool = False,
+    seed: int = 99,
+) -> dict[str, torch.Tensor]:
+    g = torch.Generator().manual_seed(seed)
+    hc_h = hidden * hc_count
+    t: dict[str, torch.Tensor] = {}
+
+    def _norm(name: str):
+        w0 = 0.1 * torch.randn(hc_count, hidden, generator = g)
+        if canonical_v4:
+            t[name] = w0
+        else:
+            t[name] = (1.0 + w0).reshape(hc_h)
+
+    def _gate(name: str, shape_4d: tuple[int, ...], scale: float = 0.15):
+        v = scale * torch.randn(*shape_4d, generator = g)
+        t[name] = v if canonical_v4 else v.reshape(*(shape_4d[:-2] + (hc_h,)))
+
+    _norm("workspace_entry.norm_s.weight")
+    _norm("workspace_entry.norm_a.weight")
+    t["workspace_entry.entry_a"] = 0.05 * torch.randn(rank, hc_h * 2, generator = g)
+    t["workspace_entry.entry_b"] = 0.05 * torch.randn(hc_h, rank, generator = g)
+    _gate("workspace_entry.g_state_base", (hc_count, hidden))
+    _gate("workspace_entry.g_mix_base", (hc_count, hidden))
+    for suffix in ("g_state_pass", "g_state_rem", "g_mix_pass", "g_mix_rem"):
+        _gate(f"workspace_entry.{suffix}", (n_slots, hc_count, hidden), scale = 0.05)
+
+    for lid in mixer_layers:
+        pfx = f"cross_pass_mixers.{lid}." if canonical_v4 else f"core_steps.{lid - core_start}.mixer."
+        _norm(f"{pfx}norm.weight")
+        t[f"{pfx}mix_a"] = 0.05 * torch.randn(rank, hc_h, generator = g)
+        t[f"{pfx}mix_b"] = 0.05 * torch.randn(hc_h, rank, generator = g)
+        _gate(f"{pfx}gamma", (hc_count, hidden))
+        _gate(f"{pfx}delta_kappa", (hc_count, hidden))
+        for suffix in ("gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem"):
+            _gate(f"{pfx}{suffix}", (n_slots, hc_count, hidden), scale = 0.05)
+
+    # Include zero LoRA pairs (including router gate) to verify skip behavior & canonical mapping
+    for lid in range(core_start, core_end):
+        for submod, d_in, d_out in (
+            ("self_attn.o_proj", hidden, hidden),
+            ("mlp.gate.lora_proj" if canonical_v4 else "mlp.gate", hidden, 16),
+        ):
+            pfx = f"layers.{lid}.{submod}" if canonical_v4 else f"core_steps.{lid - core_start}.layer.{submod}"
+            t[f"{pfx}.lora_a"] = 0.05 * torch.randn(4, d_in, generator = g)
+            t[f"{pfx}.lora_b"] = torch.zeros(d_out, 4) if zero_loras else 0.05 * torch.randn(d_out, 4, generator = g)
+            t[f"{pfx}.pass_delta"] = 0.05 * torch.randn(n_slots, 4, generator = g)
+            t[f"{pfx}.rem_delta"] = 0.05 * torch.randn(n_slots, 4, generator = g)
+    return t
+
+
+def test_v4_workspace_entry_and_sparse_mixer_exact_parity():
+    hidden, hc, cs, ce, rank, T = 32, 4, 12, 20, 8, 3
+    mixer_layers = (15, 19)
+    tensors = _build_v4_sparse_ckpt(
+        hidden = hidden, hc_count = hc, core_start = cs, core_end = ce,
+        mixer_layers = mixer_layers, rank = rank, canonical_v4 = False,
+    )
+    cfg = LoopAdapterConfig(
+        ckpt_path = "synthetic",
+        num_passes = T,
+        core_start = cs,
+        core_end = ce,
+        coda_lora_layers = 0,
+        fp32_mixer = True,
+        mixer_rank = rank,
+        entry_rank = rank,
+        mixer_layers = mixer_layers,
+        s_hat_mode = "rms_match",
+        delta_rms_match = True,
+        t_max = 3,
+    )
+    adapter = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = tensors)
+    adapter.to("cpu")
+
+    assert len(adapter.layer_loras) == 0
+    assert adapter.mixer_step_map == {3: 0, 7: 1}
+    assert len(adapter.cross_pass_mixers[0]) == 2
+
+    anchor = torch.randn(2, 3, hc * hidden, dtype = torch.float32)
+    s_prev = torch.randn(2, 3, hc * hidden, dtype = torch.float32)
+
+    p = 2
+    p_idx = min(p - 1, 1)  # clamped to max_slot = T_max - 2 = 1
+    rem_idx = min(T - 1 - p, 1)
+
+    out_we, s_unit = adapter.apply_workspace_entry_with_unit(p, anchor, s_prev)
+    ns = _ref_grouped_norm(s_prev, tensors["workspace_entry.norm_s.weight"], hc)
+    na = _ref_grouped_norm(anchor, tensors["workspace_entry.norm_a.weight"], hc)
+    s_hat = _ref_rms_match_per_stream(ns, anchor, hc)
+    delta_we = (torch.cat([ns, na], dim = -1) @ tensors["workspace_entry.entry_a"].T) @ tensors["workspace_entry.entry_b"].T
+    delta_we_matched = _ref_rms_match_per_stream(delta_we, anchor, hc)
+    gs = torch.tanh(tensors["workspace_entry.g_state_base"] + tensors["workspace_entry.g_state_pass"][p_idx] + tensors["workspace_entry.g_state_rem"][rem_idx])
+    gm = torch.tanh(tensors["workspace_entry.g_mix_base"] + tensors["workspace_entry.g_mix_pass"][p_idx] + tensors["workspace_entry.g_mix_rem"][rem_idx])
+    ref_we = anchor + gs * (s_hat - anchor) + gm * delta_we_matched
+    torch.testing.assert_close(out_we, ref_we, atol = 1e-5, rtol = 1e-5)
+
+    h_all = adapter.prepare_pass_mixers(p, s_unit)
+    # Non-mixer layer step must be an exact identity no-op
+    assert adapter.apply_cross_pass_mixer_prepared(p, 0, out_we, h_all) is out_we
+    assert adapter.apply_cross_pass_mixer(p, 4, out_we, s_prev) is out_we
+
+    # Active sparse mixer step (lid=19 -> step_idx=7) must match delta_rms_match formula
+    out_mx = adapter.apply_cross_pass_mixer_prepared(p, 7, out_we, h_all)
+    pfx = "core_steps.7.mixer."
+    u = _ref_grouped_norm(s_prev, tensors[f"{pfx}norm.weight"], hc)
+    delta_mx = (u @ tensors[f"{pfx}mix_a"].T) @ tensors[f"{pfx}mix_b"].T
+    delta_mx_matched = _ref_rms_match_per_stream(delta_mx, out_we, hc)
+    g_eff = torch.tanh(tensors[f"{pfx}gamma"] + tensors[f"{pfx}gamma_pass"][p_idx] + tensors[f"{pfx}gamma_rem"][rem_idx])
+    dk_eff = torch.tanh(tensors[f"{pfx}delta_kappa"] + tensors[f"{pfx}dkappa_pass"][p_idx] + tensors[f"{pfx}dkappa_rem"][rem_idx])
+    ref_mx = out_we * (1.0 + dk_eff) + g_eff * delta_mx_matched
+    torch.testing.assert_close(out_mx, ref_mx, atol = 1e-5, rtol = 1e-5)
+
+
+def test_v4_both_ckpt_formats_identical():
+    hidden, hc, cs, ce, rank, T = 32, 4, 12, 20, 8, 3
+    mixer_layers = (15, 19)
+    t_alesha = _build_v4_sparse_ckpt(
+        hidden = hidden, hc_count = hc, core_start = cs, core_end = ce,
+        mixer_layers = mixer_layers, rank = rank, canonical_v4 = False, seed = 77,
+    )
+    t_canon = _build_v4_sparse_ckpt(
+        hidden = hidden, hc_count = hc, core_start = cs, core_end = ce,
+        mixer_layers = mixer_layers, rank = rank, canonical_v4 = True, seed = 77,
+    )
+    cfg = LoopAdapterConfig(
+        ckpt_path = "synthetic",
+        num_passes = T,
+        core_start = cs,
+        core_end = ce,
+        coda_lora_layers = 0,
+        fp32_mixer = True,
+        mixer_rank = rank,
+        entry_rank = rank,
+        mixer_layers = mixer_layers,
+        s_hat_mode = "rms_match",
+        delta_rms_match = True,
+        t_max = 3,
+    )
+    a1 = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = t_alesha)
+    a2 = LoopAdapter(cfg, hidden_size = hidden, hc_count = hc, tensors = t_canon)
+    assert len(a1.layer_loras) == 0 and len(a2.layer_loras) == 0
+
+    anchor = torch.randn(2, 4, hc * hidden)
+    m_prev = torch.randn(2, 4, hc * hidden)
+    for p in range(1, T):
+        o1, u1 = a1.apply_workspace_entry_with_unit(p, anchor, m_prev)
+        o2, u2 = a2.apply_workspace_entry_with_unit(p, anchor, m_prev)
+        torch.testing.assert_close(o1, o2, atol = 1e-5, rtol = 1e-5)
+        h1 = a1.prepare_pass_mixers(p, u1)
+        h2 = a2.prepare_pass_mixers(p, u2)
+        for st in range(ce - cs):
+            o1 = a1.apply_cross_pass_mixer_prepared(p, st, o1, h1)
+            o2 = a2.apply_cross_pass_mixer_prepared(p, st, o2, h2)
+        torch.testing.assert_close(o1, o2, atol = 1e-5, rtol = 1e-5)
+
+
+def test_loop_cd_per_stream_cpu_and_triton():
+    torch.manual_seed(321)
+    B, S, H, D = 2, 7, 4, 64
+    m_cur = torch.randn(B, S, H * D, dtype = torch.float32)
+    m_ref = torch.randn(B, S, H * D, dtype = torch.float32)
+    rs = torch.tensor([1.0, 0.25], dtype = torch.float32)
+
+    got = apply_loop_cd_hidden(
+        m_cur, m_ref, 0.15, rms_match = True, outlier_rms_thresh = 0.0,
+        row_omega_scale = rs, rms_mode = "per_stream", hc_count = H,
+    )
+    mf4 = m_cur.reshape(B, S, H, D)
+    rf4 = m_ref.reshape(B, S, H, D)
+    ext4 = mf4 + (0.15 * rs.reshape(B, 1, 1, 1)) * (mf4 - rf4)
+    s_rms = torch.sqrt(torch.mean(ext4 * ext4, dim = -1, keepdim = True) + 1e-6)
+    r_rms = torch.sqrt(torch.mean(mf4 * mf4, dim = -1, keepdim = True) + 1e-6)
+    ref = (ext4 * (r_rms / s_rms)).reshape(B, S, H * D)
+    torch.testing.assert_close(got, ref, atol = 1e-5, rtol = 1e-5)
+
+    if torch.cuda.is_available():
+        free_b, _ = torch.cuda.mem_get_info(0)
+        if free_b >= (128 << 20):
+            for dt, atol in ((torch.float32, 2e-5), (torch.float16, 2e-3)):
+                got_gpu = apply_loop_cd_hidden(
+                    m_cur.to(device = "cuda:0", dtype = dt),
+                    m_ref.to(device = "cuda:0", dtype = dt),
+                    0.15,
+                    rms_match = True,
+                    outlier_rms_thresh = 0.0,
+                    row_omega_scale = rs.to(device = "cuda:0"),
+                    rms_mode = "per_stream",
+                    hc_count = H,
+                )
+                torch.testing.assert_close(got_gpu.cpu().float(), ref, atol = atol, rtol = atol)
+
+
+def test_from_env_parses_v4_json(tmp_path, monkeypatch):
+    import json
+    ckpt_p = tmp_path / "ckpt_best_alesha_v3.safetensors"
+    json_p = tmp_path / "ckpt_best_alesha_v3.json"
+    ckpt_p.write_bytes(b"")
+    json_p.write_text(json.dumps({
+        "version": 3,
+        "T_max": 3,
+        "loop_config": {
+            "mode": "gated_workspace",
+            "core_start": 12,
+            "core_end": 28,
+            "num_passes": 3,
+            "max_trained_passes": 3,
+            "entry_rank": 128,
+            "mixer_rank": 128,
+            "coda_lora_layers": 0,
+            "delta_rms_match": True,
+            "loop_cd_omega": 0.0,
+            "loop_cd_ref": "first",
+            "loop_cd_rms_match": True,
+            "loop_cd_rms_mode": "per_stream",
+            "mixer_layers": [15, 19, 23, 27],
+            "s_hat_mode": "rms_match",
+        },
+    }))
+    monkeypatch.setenv("EXL3_LOOP_ADAPTER", str(ckpt_p))
+    monkeypatch.setenv("EXL3_LOOP_PASSES", "3")
+    monkeypatch.delenv("EXL3_LOOP_CD_OMEGA", raising = False)
+    monkeypatch.delenv("EXL3_LOOP_CD_REF", raising = False)
+    monkeypatch.delenv("EXL3_LOOP_CD_OUTLIER_THRESH", raising = False)
+
+    cfg = LoopAdapterConfig.from_env()
+    assert cfg is not None
+    assert cfg.core_start == 12 and cfg.core_end == 28 and cfg.num_passes == 3
+    assert cfg.mixer_layers == (15, 19, 23, 27)
+    assert cfg.s_hat_mode == "rms_match"
+    assert cfg.delta_rms_match is True
+    assert cfg.loop_cd_ref == "first"
+    assert cfg.loop_cd_rms_mode == "per_stream"
+    assert cfg.loop_cd_outlier_thresh == 0.0
+    assert cfg.t_max == 3

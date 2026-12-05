@@ -228,6 +228,8 @@ def _triton_loop_cd_hidden(
     delta_min: float = 0.0,
     delta_max: float = 0.0,
     row_omega_scale: torch.Tensor | None = None,
+    rms_mode: str = "global",
+    hc_count: int = 4,
     eps: float = 1e-6,
 ) -> torch.Tensor | None:
     """Fused single-launch Triton kernel for ratio-preserving & trust-region LoopCD-Hidden."""
@@ -236,11 +238,19 @@ def _triton_loop_cd_hidden(
         return None
 
     orig_shape = m_cur.shape
-    seq_len = 1 if len(orig_shape) == 2 else int(orig_shape[1])
-    if len(orig_shape) == 4:
+    base_seq = 1 if len(orig_shape) == 2 else int(orig_shape[1])
+    if rms_mode == "per_stream":
+        hc = int(orig_shape[2]) if len(orig_shape) == 4 else int(hc_count)
+        D_stream = int(orig_shape[3]) if len(orig_shape) == 4 else (int(orig_shape[-1]) // hc)
+        seq_len = base_seq * hc
+        m_2d = m_cur.reshape(-1, D_stream)
+        r_2d = m_ref.reshape(-1, D_stream)
+    elif len(orig_shape) == 4:
+        seq_len = base_seq
         m_2d = m_cur.reshape(orig_shape[0] * orig_shape[1], orig_shape[2] * orig_shape[3])
         r_2d = m_ref.reshape(orig_shape[0] * orig_shape[1], orig_shape[2] * orig_shape[3])
     else:
+        seq_len = base_seq
         D_last = orig_shape[-1]
         m_2d = m_cur.reshape(-1, D_last)
         r_2d = m_ref.reshape(-1, D_last)
@@ -397,6 +407,8 @@ def apply_loop_cd_hidden(
     delta_min: float = 0.0,
     delta_max: float = 0.0,
     row_omega_scale: torch.Tensor | None = None,
+    rms_mode: str = "global",
+    hc_count: int = 4,
     eps: float = 1e-6,
 ) -> torch.Tensor:
     """Apply optional ratio-preserving & trust-region LoopCD-Hidden extrapolation across flattened streams."""
@@ -420,12 +432,22 @@ def apply_loop_cd_hidden(
             delta_min = delta_min,
             delta_max = delta_max,
             row_omega_scale = row_omega_scale,
+            rms_mode = rms_mode,
+            hc_count = hc_count,
             eps = eps,
         )
         if fused is not None:
             return fused
 
-    if len(orig_shape) == 4:
+    if rms_mode == "per_stream":
+        if len(orig_shape) == 4:
+            mf = m_cur.float()
+            rf = m_ref.float()
+        else:
+            d_s = orig_shape[-1] // hc_count
+            mf = m_cur.reshape(*orig_shape[:-1], hc_count, d_s).float()
+            rf = m_ref.reshape(*orig_shape[:-1], hc_count, d_s).float()
+    elif len(orig_shape) == 4:
         mf = m_cur.reshape(orig_shape[0], orig_shape[1], orig_shape[2] * orig_shape[3]).float()
         rf = m_ref.reshape(orig_shape[0], orig_shape[1], orig_shape[2] * orig_shape[3]).float()
     else:
@@ -505,11 +527,17 @@ class HCWorkspaceEntry(nn.Module):
         rank: int,
         eps: float = 1e-6,
         weight_dtype: torch.dtype = torch.float32,
+        s_hat_mode: str = "mul_ref_rms",
+        delta_rms_match: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.hc_count = int(hc_count)
         self.eps = float(eps)
+        if s_hat_mode not in ("mul_ref_rms", "rms_match"):
+            raise ValueError(f"Unsupported s_hat_mode={s_hat_mode!r}")
+        self.s_hat_mode = str(s_hat_mode)
+        self.delta_rms_match = bool(delta_rms_match)
         hc_hidden = self.hc_count * self.hidden_size
         eff_rank = min(int(rank), hc_hidden)
 
@@ -519,6 +547,8 @@ class HCWorkspaceEntry(nn.Module):
         self.register_buffer("one_minus_gs", torch.ones(hc_hidden, dtype = torch.float32))
         self.register_buffer("gs_norm_s", torch.zeros(hc_hidden, dtype = torch.float32))
         self.register_buffer("gm_eff", torch.zeros(hc_hidden, dtype = torch.float32))
+        self.register_buffer("nw_s", torch.ones(hc_hidden, dtype = torch.float32))
+        self.register_buffer("gs_tanh", torch.zeros(hc_hidden, dtype = torch.float32))
 
     @torch.no_grad()
     def load_from_ckpt(
@@ -550,7 +580,9 @@ class HCWorkspaceEntry(nn.Module):
         self.entry_b_t.copy_(eb_t.to(self.entry_b_t.dtype))
         self.one_minus_gs.copy_(1.0 - gs_tanh)
         self.gs_norm_s.copy_(gs_tanh * nw_s)
-        self.gm_eff.copy_(gm)
+        self.gm_eff.copy_(torch.tanh(gm) if self.delta_rms_match else gm)
+        self.nw_s.copy_(nw_s)
+        self.gs_tanh.copy_(gs_tanh)
 
     def forward_with_unit(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
         """Compute updated 4-stream state and return (out, s_unit [R, H*D]) for mixer reuse."""
@@ -568,10 +600,32 @@ class HCWorkspaceEntry(nn.Module):
         )
         delta = (ua_cat @ self.entry_a_eff_t) @ self.entry_b_t
         s_unit = ua_cat[:, :hc_hidden]
-        out = _triton_workspace_epilogue(
-            af, s_unit, rms_a, delta, self.one_minus_gs, self.gs_norm_s, self.gm_eff, self.hc_count, self.hidden_size,
+        if self.s_hat_mode == "mul_ref_rms" and not self.delta_rms_match:
+            out = _triton_workspace_epilogue(
+                af, s_unit, rms_a, delta, self.one_minus_gs, self.gs_norm_s, self.gm_eff, self.hc_count, self.hidden_size,
+            )
+            return out.reshape(orig_shape), s_unit
+
+        R = af.shape[0]
+        H, D = self.hc_count, self.hidden_size
+        af4 = af.float().reshape(R, H, D)
+        ns4 = s_unit.float().reshape(R, H, D) * self.nw_s.reshape(1, H, D)
+        ra4 = rms_a.reshape(R, H, 1)
+        if self.s_hat_mode == "rms_match":
+            ns_rms = torch.sqrt(torch.mean(ns4 * ns4, dim = -1, keepdim = True) + self.eps)
+            s_hat4 = ns4 * (ra4 / ns_rms)
+        else:
+            s_hat4 = ns4 * ra4
+        d4 = delta.float().reshape(R, H, D)
+        if self.delta_rms_match:
+            d_rms = torch.sqrt(torch.mean(d4 * d4, dim = -1, keepdim = True) + self.eps)
+            d4 = d4 * (ra4 / d_rms)
+        out4 = (
+            af4
+            + self.gs_tanh.reshape(1, H, D) * (s_hat4 - af4)
+            + self.gm_eff.reshape(1, H, D) * d4
         )
-        return out.reshape(orig_shape), s_unit
+        return out4.reshape(orig_shape).to(af.dtype), s_unit
 
     def forward(self, anchor: torch.Tensor, s_prev: torch.Tensor) -> torch.Tensor:
         out, _ = self.forward_with_unit(anchor, s_prev)
@@ -588,12 +642,14 @@ class HCCrossPassMixer(nn.Module):
         rank: int,
         eps: float = 1e-6,
         weight_dtype: torch.dtype = torch.float32,
+        delta_rms_match: bool = False,
     ) -> None:
         super().__init__()
         self.hidden_size = int(hidden_size)
         self.hc_count = int(hc_count)
         self.rank = min(int(rank), self.hc_count * self.hidden_size)
         self.eps = float(eps)
+        self.delta_rms_match = bool(delta_rms_match)
         hc_hidden = self.hc_count * self.hidden_size
 
         # Algebraically folded matrices + FP32 vectors (mix_a_eff_t may be dropped into mix_a_all)
@@ -630,8 +686,12 @@ class HCCrossPassMixer(nn.Module):
         self.mix_a_eff_t.copy_((nw.unsqueeze(1) * ma_t).to(self.mix_a_eff_t.dtype))
         # Keep g_eff separate from mix_b_t to avoid FP16 underflow on small gamma
         self.mix_b_t.copy_(mb_t.to(self.mix_b_t.dtype))
-        self.g_eff.copy_(g)
-        self.scale_x.copy_(1.0 + dk)
+        if self.delta_rms_match:
+            self.g_eff.copy_(torch.tanh(g))
+            self.scale_x.copy_(1.0 + torch.tanh(dk))
+        else:
+            self.g_eff.copy_(g)
+            self.scale_x.copy_(1.0 + dk)
 
     def drop_mix_a(self, view: torch.Tensor) -> None:
         """Drop per-layer mix_a buffer after stacking into LoopAdapter.mix_a_all."""
@@ -647,7 +707,20 @@ class HCCrossPassMixer(nn.Module):
         if not x_2d.is_contiguous():
             x_2d = x_2d.contiguous()
         delta = h_step @ self.mix_b_t
-        out = _triton_scale_add(x_2d, self.scale_x, self.g_eff, delta)
+        if not self.delta_rms_match:
+            out = _triton_scale_add(x_2d, self.scale_x, self.g_eff, delta)
+            return out.reshape(orig_shape)
+        R = x_2d.shape[0]
+        H, D = self.hc_count, self.hidden_size
+        x4 = x_2d.float().reshape(R, H, D)
+        d4 = delta.float().reshape(R, H, D)
+        rms_x = torch.sqrt(torch.mean(x4 * x4, dim = -1, keepdim = True) + self.eps)
+        rms_d = torch.sqrt(torch.mean(d4 * d4, dim = -1, keepdim = True) + self.eps)
+        d_scaled = d4 * (rms_x / rms_d)
+        out = (
+            x4 * self.scale_x.reshape(1, H, D)
+            + self.g_eff.reshape(1, H, D) * d_scaled
+        ).reshape(R, hc_hidden).to(x_2d.dtype)
         return out.reshape(orig_shape)
 
     def forward_with_mix_a(self, x: torch.Tensor, m_prev: torch.Tensor, mix_a_eff_t: torch.Tensor) -> torch.Tensor:
@@ -695,7 +768,67 @@ def fold_lora_pair(
             gate = gate + tensors[kp][pi].float() + tensors[kr][ri].float()
 
     b_eff = b * (gate * scale).unsqueeze(0)  # (out, r)
+    if int(torch.count_nonzero(b_eff).item()) == 0:
+        return None
     return a.t().to(dtype).contiguous(), b_eff.t().to(dtype).contiguous()
+
+
+def _normalize_ckpt_tensors(
+    tensors: dict[str, torch.Tensor],
+    *,
+    core_start: int,
+    core_end: int,
+    hc_count: int,
+    hidden_size: int,
+) -> dict[str, torch.Tensor]:
+    """Normalize `looped-qwen4-exp-v1` (0-centered norms, cross_pass_mixers.*/layers.*) into canonical `alesha-v3` keys."""
+    has_v4_keys = any(k.startswith("cross_pass_mixers.") or k.startswith("layers.") for k in tensors)
+    ns_w = tensors.get("workspace_entry.norm_s.weight")
+    if not has_v4_keys and (ns_w is None or ns_w.ndim == 1):
+        return tensors
+
+    hc_hidden = int(hc_count) * int(hidden_size)
+    out: dict[str, torch.Tensor] = {}
+    for k, t in tensors.items():
+        if k in ("workspace_entry.norm_s.weight", "workspace_entry.norm_a.weight"):
+            out[k] = (1.0 + t.float()).reshape(hc_hidden).contiguous()
+        elif k in ("workspace_entry.g_state_base", "workspace_entry.g_mix_base"):
+            out[k] = t.float().reshape(hc_hidden).contiguous()
+        elif k in (
+            "workspace_entry.g_state_pass",
+            "workspace_entry.g_state_rem",
+            "workspace_entry.g_mix_pass",
+            "workspace_entry.g_mix_rem",
+        ):
+            out[k] = t.float().reshape(-1, hc_hidden).contiguous()
+        elif k.startswith("cross_pass_mixers."):
+            parts = k.split(".")
+            lid = int(parts[1])
+            rest = ".".join(parts[2:])
+            pfx = f"core_steps.{lid - int(core_start)}.mixer."
+            if rest == "norm.weight":
+                out[pfx + rest] = (1.0 + t.float()).reshape(hc_hidden).contiguous()
+            elif rest in ("gamma", "delta_kappa"):
+                out[pfx + rest] = t.float().reshape(hc_hidden).contiguous()
+            elif rest in ("gamma_pass", "gamma_rem", "dkappa_pass", "dkappa_rem"):
+                out[pfx + rest] = t.float().reshape(-1, hc_hidden).contiguous()
+            else:
+                out[pfx + rest] = t
+        elif k.startswith("layers."):
+            parts = k.split(".")
+            lid = int(parts[1])
+            rest = ".".join(parts[2:])
+            if rest.startswith("mlp.gate.lora_proj."):
+                rest = "mlp.gate." + rest[len("mlp.gate.lora_proj."):]
+            if int(core_start) <= lid < int(core_end):
+                out[f"core_steps.{lid - int(core_start)}.layer.{rest}"] = t
+            elif lid >= int(core_end):
+                out[f"coda.{lid - int(core_end)}.{rest}"] = t
+            else:
+                out[k] = t
+        else:
+            out[k] = t
+    return out
 
 
 @dataclass
@@ -712,10 +845,14 @@ class LoopAdapterConfig:
     mode: str = "gated_workspace"
     mixer_rank: int = 128
     entry_rank: int = 128
+    mixer_layers: tuple[int, ...] | None = None
+    s_hat_mode: str = "mul_ref_rms"
+    delta_rms_match: bool = False
     t_max: int | None = None
     loop_cd_omega: float = 0.0
     loop_cd_ref: str = "prev"
     loop_cd_rms_match: bool = True
+    loop_cd_rms_mode: str = "global"
     loop_cd_outlier_thresh: float = 8.0
     loop_cd_delta_min: float = 0.0
     loop_cd_delta_max: float = 0.0
@@ -737,6 +874,7 @@ class LoopAdapterConfig:
             raise ValueError(f"EXL3_LOOP_PASSES={num_passes} exceeds maximum 8")
 
         ckpt_file = Path(os.path.expanduser(ckpt))
+        raw_json: Any = None
         meta: dict[str, Any] = {}
         json_path = ckpt_file.with_suffix(".json")
         if json_path.is_file():
@@ -756,6 +894,29 @@ class LoopAdapterConfig:
         dmin_raw = os.environ.get("EXL3_LOOP_CD_DELTA_MIN", "").strip()
         dmax_raw = os.environ.get("EXL3_LOOP_CD_DELTA_MAX", "").strip()
 
+        raw_ml = meta.get("mixer_layers")
+        mixer_layers = tuple(int(x) for x in raw_ml) if raw_ml is not None else None
+        s_hat_mode = str(meta.get("s_hat_mode", "mul_ref_rms"))
+        delta_rms_match = bool(meta.get("delta_rms_match", False))
+        loop_cd_rms_mode = str(meta.get("loop_cd_rms_mode", "global"))
+
+        cd_ref_raw = os.environ.get("EXL3_LOOP_CD_REF", "").strip()
+        loop_cd_ref = cd_ref_raw if cd_ref_raw else str(meta.get("loop_cd_ref", "prev"))
+
+        out_thresh_raw = os.environ.get("EXL3_LOOP_CD_OUTLIER_THRESH", "").strip()
+        if out_thresh_raw:
+            outlier_thresh = float(out_thresh_raw)
+        elif "loop_cd_outlier_thresh" in meta and meta["loop_cd_outlier_thresh"] is not None:
+            outlier_thresh = float(meta["loop_cd_outlier_thresh"])
+        else:
+            outlier_thresh = 0.0 if loop_cd_rms_mode == "per_stream" else 8.0
+
+        raw_tmax = meta.get("t_max")
+        if raw_tmax is None:
+            raw_tmax = meta.get("max_trained_passes")
+        if raw_tmax is None and isinstance(raw_json, dict):
+            raw_tmax = raw_json.get("T_max")
+
         return cls(
             ckpt_path = str(ckpt_file),
             num_passes = num_passes,
@@ -769,10 +930,15 @@ class LoopAdapterConfig:
             mode = str(meta.get("mode", "gated_workspace")),
             mixer_rank = int(meta.get("mixer_rank", 128)),
             entry_rank = int(meta.get("entry_rank", 128)),
-            t_max = int(meta["t_max"]) if meta.get("t_max") is not None else None,
+            mixer_layers = mixer_layers,
+            s_hat_mode = s_hat_mode,
+            delta_rms_match = delta_rms_match,
+            t_max = int(raw_tmax) if raw_tmax is not None else None,
             loop_cd_omega = omega,
-            loop_cd_ref = str(meta.get("loop_cd_ref", "prev")),
+            loop_cd_ref = loop_cd_ref,
             loop_cd_rms_match = bool(meta.get("loop_cd_rms_match", True)),
+            loop_cd_rms_mode = loop_cd_rms_mode,
+            loop_cd_outlier_thresh = outlier_thresh,
             loop_cd_delta_min = float(dmin_raw) if dmin_raw else 0.0,
             loop_cd_delta_max = float(dmax_raw) if dmax_raw else 0.0,
             loop_cd_think_only = (os.environ.get("EXL3_LOOP_CD_THINK_ONLY", "").strip() == "1"),
@@ -821,17 +987,40 @@ class LoopAdapter:
             if not Path(cfg.ckpt_path).is_file():
                 raise FileNotFoundError(f"EXL3_LOOP_ADAPTER checkpoint not found: {cfg.ckpt_path}")
             tensors = st_torch.load_file(cfg.ckpt_path, device = "cpu")
+        tensors = _normalize_ckpt_tensors(
+            tensors,
+            core_start = cs,
+            core_end = ce,
+            hc_count = self.hc_count,
+            hidden_size = self.hidden_size,
+        )
+
+        if cfg.mixer_layers is not None:
+            mixer_steps = sorted({int(lid) - cs for lid in cfg.mixer_layers})
+            for st in mixer_steps:
+                if not (0 <= st < (ce - cs)):
+                    raise ValueError(f"mixer_layer {cs + st} outside core [{cs}, {ce})")
+        else:
+            mixer_steps = [st for st in range(ce - cs) if f"core_steps.{st}.mixer.mix_a" in tensors]
+        self.mixer_step_map: dict[int, int] = {st: idx for idx, st in enumerate(mixer_steps)}
 
         max_slot = (max(0, int(cfg.t_max) - 2) if (cfg.t_max is not None and int(cfg.t_max) >= 2) else None)
         lora_dtype = torch.float32 if cfg.fp32_lora_eval else torch.float16
         mixer_dtype = torch.float32 if (cfg.fp32_mixer or cfg.fp32_lora_eval) else torch.float16
+        hc_hidden = self.hc_count * self.hidden_size
 
         for p in range(1, T):
             p_idx = p - 1
             rem_idx = T - 1 - p
 
             we = HCWorkspaceEntry(
-                self.hidden_size, self.hc_count, cfg.entry_rank, eps = self.rms_norm_eps, weight_dtype = mixer_dtype,
+                self.hidden_size,
+                self.hc_count,
+                cfg.entry_rank,
+                eps = self.rms_norm_eps,
+                weight_dtype = mixer_dtype,
+                s_hat_mode = cfg.s_hat_mode,
+                delta_rms_match = cfg.delta_rms_match,
             )
             we.load_from_ckpt(
                 tensors,
@@ -843,9 +1032,14 @@ class LoopAdapter:
             self.workspace_entries.append(we)
 
             pass_mixers = nn.ModuleList()
-            for step_i in range(ce - cs):
+            for step_i in mixer_steps:
                 mx = HCCrossPassMixer(
-                    self.hidden_size, self.hc_count, cfg.mixer_rank, eps = self.rms_norm_eps, weight_dtype = mixer_dtype,
+                    self.hidden_size,
+                    self.hc_count,
+                    cfg.mixer_rank,
+                    eps = self.rms_norm_eps,
+                    weight_dtype = mixer_dtype,
+                    delta_rms_match = cfg.delta_rms_match,
                 )
                 mx.load_from_ckpt(
                     tensors,
@@ -857,6 +1051,7 @@ class LoopAdapter:
                 )
                 pass_mixers.append(mx)
 
+            for step_i in range(ce - cs):
                 layer_loras: dict[str, Any] = {}
                 for submod in _CORE_SUBMOD_NAMES:
                     folded = fold_lora_pair(
@@ -876,7 +1071,10 @@ class LoopAdapter:
                     self.layer_loras[(cs + step_i, p)] = layer_loras
 
             self.cross_pass_mixers.append(pass_mixers)
-            ma_all = torch.cat([mx.mix_a_eff_t for mx in pass_mixers], dim = 1).contiguous()
+            if pass_mixers:
+                ma_all = torch.cat([mx.mix_a_eff_t for mx in pass_mixers], dim = 1).contiguous()
+            else:
+                ma_all = torch.empty((hc_hidden, 0), dtype = mixer_dtype)
             self.mix_a_all.append(ma_all)
             offset = 0
             for mx in pass_mixers:
@@ -1161,7 +1359,11 @@ class LoopAdapter:
         merged_r, merged_ba = self.premerge_static_projections()
         mb = self.vram_bytes() / (1024.0 * 1024.0)
         eff_layers = getattr(model.config, "num_hidden_layers", 48) + (self.cfg.num_passes - 1) * (self.cfg.core_end - self.cfg.core_start)
-        extras = []
+        extras = [f"mixers={len(self.mixer_step_map)}"]
+        if self.cfg.delta_rms_match or self.cfg.s_hat_mode != "mul_ref_rms":
+            extras.append(f"s_hat={self.cfg.s_hat_mode}")
+            if self.cfg.delta_rms_match:
+                extras.append("v4_rms=1")
         if self.cfg.loop_cd_delta_min > 0.0 or self.cfg.loop_cd_delta_max > 0.0:
             extras.append(f"cd_tr=({self.cfg.loop_cd_delta_min},{self.cfg.loop_cd_delta_max})")
         if self.cfg.loop_cd_think_only:
@@ -1219,8 +1421,10 @@ class LoopAdapter:
         return out
 
     def prepare_pass_mixers(self, pass_idx: int, m_prev_unit: torch.Tensor) -> torch.Tensor:
-        """Project m_prev_unit once across all core mixer A matrices for this pass."""
+        """Project m_prev_unit once across all active core mixer A matrices for this pass."""
         ma = self.mix_a_all[pass_idx - 1]
+        if ma.shape[1] == 0:
+            return torch.empty((m_prev_unit.shape[0], 0), dtype = ma.dtype, device = ma.device)
         if m_prev_unit.device != ma.device:
             m_prev_unit = m_prev_unit.to(ma.device)
         return m_prev_unit @ ma
@@ -1232,18 +1436,24 @@ class LoopAdapter:
         x: torch.Tensor,
         h_all: torch.Tensor,
     ) -> torch.Tensor:
-        mx = self.cross_pass_mixers[pass_idx - 1][step_idx]
+        packed_idx = self.mixer_step_map.get(step_idx)
+        if packed_idx is None:
+            return x
+        mx = self.cross_pass_mixers[pass_idx - 1][packed_idx]
         if self.device is not None and x.device != self.device:
             x = x.to(self.device)
         r = mx.rank
-        h_step = h_all[:, step_idx * r : (step_idx + 1) * r]
+        h_step = h_all[:, packed_idx * r : (packed_idx + 1) * r]
         return mx.forward_from_latent(x, h_step)
 
     def apply_cross_pass_mixer(self, pass_idx: int, step_idx: int, x: torch.Tensor, m_prev: torch.Tensor) -> torch.Tensor:
-        mx = self.cross_pass_mixers[pass_idx - 1][step_idx]
+        packed_idx = self.mixer_step_map.get(step_idx)
+        if packed_idx is None:
+            return x
+        mx = self.cross_pass_mixers[pass_idx - 1][packed_idx]
         ma_all = self.mix_a_all[pass_idx - 1]
         r = mx.rank
-        ma = ma_all[:, step_idx * r : (step_idx + 1) * r]
+        ma = ma_all[:, packed_idx * r : (packed_idx + 1) * r]
         if self.device is not None:
             if x.device != self.device:
                 x = x.to(self.device)
@@ -1267,4 +1477,6 @@ class LoopAdapter:
             delta_min = self.cfg.loop_cd_delta_min,
             delta_max = self.cfg.loop_cd_delta_max,
             row_omega_scale = row_omega_scale,
+            rms_mode = self.cfg.loop_cd_rms_mode,
+            hc_count = self.hc_count,
         )
