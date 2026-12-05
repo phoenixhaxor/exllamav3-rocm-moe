@@ -441,6 +441,8 @@ class Model(Model_TPMixin, Model_LSMixin):
 
 
     def unload(self):
+        if hasattr(self, "_seg_graph_clear"):
+            self._seg_graph_clear()
         for module in self.modules:
             module.unload()
         if getattr(self, "loop_adapter", None) is not None:

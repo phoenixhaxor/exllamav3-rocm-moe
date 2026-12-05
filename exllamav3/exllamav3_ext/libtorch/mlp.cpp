@@ -117,6 +117,14 @@ void BC_GatedMLP::run_bszN
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
 
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap_st);
+    if (cap_st != cudaStreamCaptureStatusNone)
+    {
+        run_bszN_gr(x, d, num_tokens, nullptr);
+        return;
+    }
+
     Graph& g = graph_bszN[graphidx];
 
     static const bool nograph = graph_disabled_for("mlp");
@@ -208,6 +216,14 @@ void BC_MLP::run_bsz1
 {
     c10::cuda::CUDAGuard device_guard(x.device());
     cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap_st);
+    if (cap_st != cudaStreamCaptureStatusNone)
+    {
+        run_bsz1_gr(x, d, nullptr);
+        return;
+    }
 
     if (graph_bsz1.disabled || (!graph_bsz1.ready && !graph_bsz1.ready_to_record))
     {

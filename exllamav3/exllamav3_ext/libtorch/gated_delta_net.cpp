@@ -390,6 +390,14 @@ void BC_GatedDeltaNetSplit::run_bszN
     Slot& s = slot(bsz, seqlen, history);
     TORCH_CHECK(s.configured, "BC_GatedDeltaNetSplit::run_bszN: slot not configured");
 
+    cudaStreamCaptureStatus cap_st = cudaStreamCaptureStatusNone;
+    cudaStreamIsCapturing(stream, &cap_st);
+    if (cap_st != cudaStreamCaptureStatusNone)
+    {
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, history, replay, replay_snap, replay_slots, s, nullptr);
+        return;
+    }
+
     // A replay pass writes the replay rows through a pointer a graph would bake in: run it eagerly
     static const bool nograph = graph_disabled_for("gdn");
     if (nograph || (history && replay.has_value()) || s.graph->disabled || (!s.graph->ready && !s.graph->ready_to_record))

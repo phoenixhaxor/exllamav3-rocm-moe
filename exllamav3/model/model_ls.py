@@ -4,9 +4,15 @@ import os
 import torch
 
 _resid_defer_enable = os.environ.get("EXL3_RESID_DEFER", "1") != "0"
+_seg_graph_enable = os.environ.get("EXL3_SEG_GRAPH", "0") != "0"
+_seg_graph_max_bsz = int(os.environ.get("EXL3_SEG_GRAPH_MAX_BSZ", "4"))
+_seg_graph_max_seq = int(os.environ.get("EXL3_SEG_GRAPH_MAX_SEQ", "4"))
+_seg_graph_max_r = int(os.environ.get("EXL3_SEG_GRAPH_MAX_R", "8"))
+_seg_graph_verify = os.environ.get("EXL3_SEG_GRAPH_VERIFY", "0") != "0"
 
 from ..modules.attn import prepare_for_attn
 from ..cache.recurrent_util import prepare_for_recurrence
+from ..util.tensor import get_for_device, g_tensor_cache
 from ..util.memory import (
     set_memory_fraction_reserve,
     set_memory_fraction_use,
@@ -325,7 +331,7 @@ class Model_LSMixin(ABC):
         cs, ce = adapter.cfg.core_start, adapter.cfg.core_end
         if lid is not None and lid >= 0:
             if lid == cs and instance == 0 and state["anchor"] is None:
-                state["anchor"] = x
+                state["anchor"] = x.clone()
             if lid == cs and instance >= 1:
                 state["m_penult"] = state["m_prev"]
                 if hasattr(adapter, "apply_workspace_entry_with_unit"):
@@ -334,6 +340,8 @@ class Model_LSMixin(ABC):
                 else:
                     x = adapter.apply_workspace_entry(instance, state["anchor"], state["m_prev"])
                     state["h_all"] = None
+                if instance == adapter.cfg.num_passes - 1:
+                    state["anchor"] = None
             if cs <= lid < ce and instance >= 1:
                 h_all = state.get("h_all")
                 if h_all is not None:
@@ -360,7 +368,7 @@ class Model_LSMixin(ABC):
         cs, ce, T = adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes
         if lid is not None and lid >= 0:
             if lid == cs - 1 and instance == 0:
-                state["anchor"] = x
+                state["anchor"] = x.clone()
             if lid == ce - 1:
                 if instance == 0:
                     state["m0"] = x
@@ -408,6 +416,116 @@ class Model_LSMixin(ABC):
         return None
 
 
+    def _seg_graph_clear(self):
+        self._seg_graphs = {}
+        self._seg_graph_plans = {}
+        self._seg_graph_pool = None
+        self._seg_cap_streams = {}
+        self._seg_graph_failed = False
+        self._seg_graph_verified = set()
+
+    def _get_gdn_segments(self, mods: list, adapter) -> dict[int, tuple[int, int]]:
+        plans = getattr(self, "_seg_graph_plans", None)
+        if plans is None:
+            plans = self._seg_graph_plans = {}
+        key = (id(mods), len(mods), adapter is not None)
+        cached = plans.get(key)
+        if cached is not None:
+            return cached
+        from ..modules.transformer import TransformerBlock
+        cs = adapter.cfg.core_start if adapter is not None else -1
+        ce = adapter.cfg.core_end if adapter is not None else -1
+        seg_map: dict[int, tuple[int, int]] = {}
+        seg_id = 0
+        i = 0
+        n = len(mods)
+        while i < n:
+            m, inst, _ = mods[i]
+            if (
+                type(m) is TransformerBlock and
+                getattr(m, "attn", None) is not None and
+                type(m.attn).__name__ == "GatedDeltaNet" and
+                getattr(m, "mlp", None) is not None and
+                m.device is not None and m.device.type == "cuda" and
+                not getattr(m.mlp, "cpu_offload", False) and
+                getattr(m.mlp, "cpu_split_first", None) is None and
+                not getattr(m.attn, "tp_reduce", False) and
+                not getattr(m.mlp, "tp_reduce", False)
+            ):
+                dev = m.device
+                start_lid = getattr(m, "layer_idx", None)
+                j = i
+                while j < n:
+                    mj, instj, _ = mods[j]
+                    if not (
+                        type(mj) is TransformerBlock and
+                        getattr(mj, "attn", None) is not None and
+                        type(mj.attn).__name__ == "GatedDeltaNet" and
+                        getattr(mj, "mlp", None) is not None and
+                        mj.device == dev and
+                        not getattr(mj.mlp, "cpu_offload", False) and
+                        getattr(mj.mlp, "cpu_split_first", None) is None and
+                        not getattr(mj.attn, "tp_reduce", False) and
+                        not getattr(mj.mlp, "tp_reduce", False)
+                    ):
+                        break
+                    lid = getattr(mj, "layer_idx", None)
+                    # Do not let a captured segment cross LoopAdapter anchor/exit boundaries
+                    # or absorb a mid-segment core workspace entry
+                    if adapter is not None and lid is not None and lid >= 0:
+                        if lid == cs - 1 or lid == ce - 1:
+                            break
+                        if j > i and lid == cs and instj >= 1:
+                            break
+                    j += 1
+                if j - i >= 2:
+                    seg_map[i] = (j, seg_id)
+                    seg_id += 1
+                    i = j
+                    continue
+            i += 1
+        plans[key] = seg_map
+        return seg_map
+
+    def _run_gdn_segment_body(
+        self,
+        mods: list,
+        start_i: int,
+        end_i: int,
+        x: torch.Tensor,
+        params: dict,
+        adapter,
+        active_passes: int | None,
+        h_all: torch.Tensor | None,
+    ) -> torch.Tensor:
+        from ..modules.transformer import TransformerBlock
+        use_loop_t2 = adapter is not None and active_passes != 1
+        cs = adapter.cfg.core_start if adapter is not None else -1
+        ce = adapter.cfg.core_end if adapter is not None else -1
+        for k in range(start_i, end_i):
+            module, instance, _ = mods[k]
+            params["layer_instance"] = instance
+            if adapter is not None:
+                lid = getattr(module, "layer_idx", None)
+                if active_passes == 1:
+                    if adapter.cfg.t1_skip_coda:
+                        params["loop_loras"] = None
+                        params["loop_skip_coda"] = True
+                    else:
+                        params["loop_loras"] = adapter.get_layer_loras(lid, 0) if (lid is not None and lid >= 0) else None
+                else:
+                    if use_loop_t2 and lid is not None and cs <= lid < ce and instance >= 1:
+                        if h_all is not None:
+                            x = adapter.apply_cross_pass_mixer_prepared(instance, lid - cs, x, h_all)
+                    params["loop_loras"] = adapter.get_layer_loras(lid, instance) if (lid is not None and lid >= 0) else None
+            nxt = mods[k + 1][0] if k + 1 < end_i else None
+            params["resid_defer"] = (
+                _resid_defer_enable and type(module) is TransformerBlock and type(nxt) is TransformerBlock and
+                nxt.device == module.device
+            )
+            x = module.forward(x, params)
+        return x
+
     def forward_ls(
         self,
         x: torch.Tensor,
@@ -420,8 +538,189 @@ class Model_LSMixin(ABC):
         active_passes = params.get("loop_passes") if adapter is not None else None
         mods = self.fwd_modules_t1 if (adapter is not None and active_passes == 1 and hasattr(self, "fwd_modules_t1")) else self.fwd_modules
         loop_state = {"anchor": None, "m0": None, "m_prev": None, "m_penult": None, "h_all": None} if adapter is not None else None
+        seg_map = (
+            self._get_gdn_segments(mods, adapter)
+            if (_seg_graph_enable and not getattr(self, "_seg_graph_failed", False))
+            else None
+        )
+        can_seg_base = (
+            seg_map is not None and
+            bool(seg_map) and
+            bool(params.get("recurrent_states")) and
+            not params.get("export_state_layers") and
+            not params.get("prefill") and
+            not params.get("pf_group") and
+            not params.get("quant_preserve") and
+            not params.get("capture") and
+            not params.get("autosplit_measure") and
+            not params.get("tp_warmup") and
+            not g_tensor_cache.tag
+        )
         try:
-            for i, (module, instance, idx) in enumerate(mods):
+            i = 0
+            n_mods = len(mods)
+            while i < n_mods:
+                module, instance, idx = mods[i]
+                seg_entry = (
+                    seg_map.get(i)
+                    if (
+                        can_seg_base and
+                        params.get("resid_pending") is None and
+                        x.is_cuda and
+                        x.dim() == 4 and
+                        1 <= x.shape[0] <= _seg_graph_max_bsz and
+                        1 <= x.shape[1] <= _seg_graph_max_seq and
+                        x.shape[0] * x.shape[1] <= _seg_graph_max_r
+                    )
+                    else None
+                )
+                if seg_entry is not None:
+                    end_i, seg_id = seg_entry
+                    dev = module.device
+                    recurrent_slots = get_for_device(params, "recurrent_slots", dev, None)
+                    cs_v = adapter.cfg.core_start if adapter is not None else -1
+                    ce_v = adapter.cfg.core_end if adapter is not None else -1
+                    start_lid = getattr(module, "layer_idx", -1)
+                    need_mix = (
+                        adapter is not None and active_passes != 1 and
+                        start_lid is not None and cs_v <= start_lid < ce_v and instance >= 1
+                    )
+                    can_mix = (
+                        not need_mix or
+                        (start_lid == cs_v and hasattr(adapter, "apply_workspace_entry_with_unit")) or
+                        (start_lid > cs_v and loop_state is not None and loop_state.get("h_all") is not None)
+                    )
+                    if recurrent_slots is not None and can_mix:
+                        if adapter is not None and active_passes != 1:
+                            lid = getattr(module, "layer_idx", None)
+                            if lid is not None and lid == cs_v:
+                                if instance == 0 and loop_state["anchor"] is None:
+                                    loop_state["anchor"] = x.clone()
+                                elif instance >= 1:
+                                    loop_state["m_penult"] = loop_state["m_prev"]
+                                    if hasattr(adapter, "apply_workspace_entry_with_unit"):
+                                        x, s_unit = adapter.apply_workspace_entry_with_unit(instance, loop_state["anchor"], loop_state["m_prev"])
+                                        loop_state["h_all"] = adapter.prepare_pass_mixers(instance, s_unit)
+                                    else:
+                                        x = adapter.apply_workspace_entry(instance, loop_state["anchor"], loop_state["m_prev"])
+                                        loop_state["h_all"] = None
+                                    if instance == adapter.cfg.num_passes - 1:
+                                        loop_state["anchor"] = None
+
+                        bsz, seqlen = int(x.shape[0]), int(x.shape[1])
+                        save_history = bool(params.get("recurrent_history", False))
+                        replay_slots = get_for_device(params, "replay_slots", dev, None) if save_history else None
+                        cache_obj = params["recurrent_states"][0].cache
+                        h_all = loop_state.get("h_all") if loop_state is not None else None
+                        use_h_all = (
+                            adapter is not None and active_passes != 1 and h_all is not None and
+                            cs_v <= start_lid < ce_v and instance >= 1
+                        )
+                        skip_coda = bool(adapter is not None and active_passes == 1 and adapter.cfg.t1_skip_coda)
+
+                        graphs = getattr(self, "_seg_graphs", None)
+                        if graphs is None:
+                            graphs = self._seg_graphs = {}
+                        gkey = (
+                            seg_id,
+                            id(mods),
+                            dev.index if dev.index is not None else 0,
+                            bsz,
+                            seqlen,
+                            save_history,
+                            replay_slots is not None,
+                            active_passes,
+                            skip_coda,
+                            use_h_all,
+                            id(cache_obj),
+                        )
+                        slot = graphs.get(gkey)
+                        if slot is None:
+                            slot = {"warmup": 0, "ready": False}
+                            graphs[gkey] = slot
+
+                        if slot["ready"]:
+                            slot["s_x"].copy_(x)
+                            slot["s_slots"].copy_(recurrent_slots)
+                            if slot["s_replay_slots"] is not None:
+                                slot["s_replay_slots"].copy_(replay_slots)
+                            if slot["s_h_all"] is not None:
+                                slot["s_h_all"].copy_(h_all)
+                            slot["graph"].replay()
+                            x = slot["s_out"]
+                            i = end_i
+                            continue
+
+                        if slot["warmup"] < 2:
+                            slot["warmup"] += 1
+                            x = self._run_gdn_segment_body(
+                                mods, i, end_i, x, params, adapter, active_passes,
+                                h_all if use_h_all else None,
+                            )
+                            i = end_i
+                            continue
+
+                        try:
+                            if getattr(self, "_seg_graph_pool", None) is None:
+                                self._seg_graph_pool = torch.cuda.graph_pool_handle()
+                            cap_streams = getattr(self, "_seg_cap_streams", None)
+                            if cap_streams is None:
+                                cap_streams = self._seg_cap_streams = {}
+                            cap_stream = cap_streams.get(dev)
+                            if cap_stream is None:
+                                cap_stream = cap_streams[dev] = torch.cuda.Stream(device = dev)
+
+                            s_x = x.clone()
+                            s_slots = recurrent_slots.clone()
+                            s_replay_slots = replay_slots.clone() if replay_slots is not None else None
+                            s_h_all = h_all.clone() if use_h_all else None
+                            cap_params = dict(params)
+                            cap_params.pop("dev_cache", None)
+                            cap_params["recurrent_slots"] = s_slots
+                            if s_replay_slots is not None:
+                                cap_params["replay_slots"] = s_replay_slots
+
+                            cur_stream = torch.cuda.current_stream(dev)
+                            cur_stream.synchronize()
+                            g = torch.cuda.CUDAGraph()
+                            with torch.cuda.graph(g, pool = self._seg_graph_pool, stream = cap_stream):
+                                s_out = self._run_gdn_segment_body(
+                                    mods, i, end_i, s_x, cap_params, adapter, active_passes, s_h_all
+                                )
+                            cap_stream.synchronize()
+                            g.replay()
+
+                            slot.update({
+                                "ready": True,
+                                "graph": g,
+                                "s_x": s_x,
+                                "s_slots": s_slots,
+                                "s_replay_slots": s_replay_slots,
+                                "s_h_all": s_h_all,
+                                "s_out": s_out,
+                            })
+                            if _seg_graph_verify:
+                                verified = getattr(self, "_seg_graph_verified", None)
+                                if verified is None:
+                                    verified = self._seg_graph_verified = set()
+                                vkey = (id(mods), seg_id, bsz, seqlen, save_history)
+                                if vkey not in verified:
+                                    verified.add(vkey)
+                                    print(f" -- Segment HIP graph captured (seg={seg_id}, layers=[{i}..{end_i}), bsz={bsz}, seq={seqlen}, hist={int(save_history)})", flush = True)
+                            x = s_out
+                            i = end_i
+                            continue
+                        except Exception as e:
+                            print(f" !! Segment HIP graph capture disabled (seg={seg_id}, bsz={bsz}, seq={seqlen}): {e}", flush = True)
+                            self._seg_graph_failed = True
+                            self._seg_graphs.clear()
+                            x = self._run_gdn_segment_body(
+                                mods, i, end_i, x, params, adapter, active_passes,
+                                h_all if use_h_all else None,
+                            )
+                            i = end_i
+                            continue
+
                 params["layer_instance"] = instance
                 if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
                     x = x[..., -num:, :].contiguous()
@@ -429,7 +728,7 @@ class Model_LSMixin(ABC):
                     x = self._loop_pre_module(adapter, module, instance, x, params, loop_state)
                 x = module.prepare_for_device(x, params)
                 # Let a block hand its final residual add to the next block's input norm (same device)
-                nxt = mods[i + 1][0] if i + 1 < len(mods) else None
+                nxt = mods[i + 1][0] if i + 1 < n_mods else None
                 params["resid_defer"] = (
                     _resid_defer_enable and type(module) is TransformerBlock and type(nxt) is TransformerBlock and
                     nxt.device == module.device
@@ -437,6 +736,7 @@ class Model_LSMixin(ABC):
                 x = module.forward(x, params)
                 if adapter is not None:
                     x = self._loop_post_module(adapter, module, instance, x, loop_state, params)
+                i += 1
         finally:
             if adapter is not None:
                 params.pop("loop_loras", None)
