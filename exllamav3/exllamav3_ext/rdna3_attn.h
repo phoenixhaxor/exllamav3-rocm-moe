@@ -30,3 +30,24 @@ bool rdna3_qsa_sparse_attend
     at::Tensor& partial_ml,
     at::Tensor& out
 );
+
+// Fused C++/HIP QSA indexer plane update: stage + RMSNorm + partial NEOX RoPE + raw append + pool update
+bool rdna3_qsa_update_planes
+(
+    const at::Tensor& qk,
+    const at::Tensor& q_norm_w,
+    const at::Tensor& k_norm_w,
+    const at::Tensor& inv_freq,
+    const at::Tensor& block_table,
+    const at::Tensor& cache_seqlens,
+    at::Tensor& q_out,
+    at::Tensor& raw_plane,
+    at::Tensor& pool_plane,
+    int bsz,
+    int seqlen,
+    int compress_ratio,
+    int page_size,
+    double attn_factor,
+    double q_eps,
+    double k_eps
+);

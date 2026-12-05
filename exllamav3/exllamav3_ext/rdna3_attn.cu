@@ -1629,3 +1629,378 @@ std::shared_ptr<TritonKernel> rdna3_attn_split_kernel(int qc, int head_dim, int 
         return nullptr;
     #endif
 }
+
+#ifdef __HIP_PLATFORM_AMD__
+namespace {
+
+bool rdna3_qsa_fused_planes_enabled()
+{
+    static const bool en = !(std::getenv("EXL3_QSA_FUSED_PLANES") && std::getenv("EXL3_QSA_FUSED_PLANES")[0] == '0');
+    return en;
+}
+
+template <int MAX_D>
+__device__ __forceinline__ float qsa_block_rstd(float v, int d, int D, float eps, float* red)
+{
+    float s = rdna3_attn::wave_sum(v * v);
+    if ((d & 31) == 0) red[d >> 5] = s;
+    __syncthreads();
+    if (d == 0)
+    {
+        float tot = 0.0f;
+        const int nw = D >> 5;
+        #pragma unroll
+        for (int w = 0; w < 8; ++w)
+            if (w < nw) tot += red[w];
+        red[0] = rsqrtf(tot / (float) D + eps);
+    }
+    __syncthreads();
+    return red[0];
+}
+
+// Single-launch fused QSA indexer update for decode (seqlen == 1).
+// Grid: (bsz, H + 1), Block: D threads (D <= 256, D % 32 == 0).
+__global__ __launch_bounds__(256)
+void qsa_update_planes_seq1_kernel
+(
+    const half* __restrict__ qk,
+    const half* __restrict__ q_norm_w,
+    const half* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq,
+    const int* __restrict__ block_table,
+    const int* __restrict__ cache_seqlens,
+    half* __restrict__ q_out,
+    half* __restrict__ raw_plane,
+    half* __restrict__ pool_plane,
+    int H,
+    int D,
+    int rope_r,
+    int P,
+    int page_size,
+    int npr,
+    float attn_factor,
+    float q_eps,
+    float k_eps
+)
+{
+    const int b = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+
+    __shared__ float red[8];
+    __shared__ half sh_y[256];
+
+    const int pos0 = cache_seqlens[b];
+    const half in_h = qk[(size_t) (b * (H + 1) + h) * D + d];
+
+    if (h < H)
+    {
+        const float xf = __half2float(in_h);
+        const float rstd = qsa_block_rstd<256>(xf, d, D, q_eps, red);
+        const float nw = __half2float(q_norm_w[d]) + 1.0f;
+        sh_y[d] = __float2half_rn(xf * rstd * nw);
+        __syncthreads();
+
+        half out_v = sh_y[d];
+        if (d < rope_r)
+        {
+            const int half_r = rope_r >> 1;
+            const bool hi = d >= half_r;
+            const int f_idx = hi ? (d - half_r) : d;
+            const float fr = inv_freq[f_idx] * (float) pos0;
+            const float sinv = __sinf(fr) * attn_factor;
+            const float cosv = __cosf(fr) * attn_factor;
+            const float v1 = __half2float(sh_y[f_idx]);
+            const float v2 = __half2float(sh_y[f_idx + half_r]);
+            out_v = __float2half_rn(hi ? (v2 * cosv + v1 * sinv) : (v1 * cosv - v2 * sinv));
+        }
+        q_out[(size_t) (b * H + h) * D + d] = out_v;
+        return;
+    }
+
+    // Raw key scatter + pool block rebuild for pos0 (all P tokens of the pool lie in one page since page_size % P == 0)
+    const int page = pos0 / page_size;
+    const int poff = pos0 - page * page_size;
+    const int phys = block_table[b * npr + page];
+    const half* page_raw = raw_plane + (size_t) phys * page_size * D;
+    raw_plane[((size_t) phys * page_size + poff) * D + d] = in_h;
+
+    const int pool_in_page = poff / P;
+    const int start_off = pool_in_page * P;
+    const int cnt = poff - start_off + 1;
+    float acc = 0.0f;
+    for (int j = 0; j < P - 1; ++j)
+    {
+        if (j < cnt - 1)
+            acc += __half2float(page_raw[(size_t) (start_off + j) * D + d]);
+    }
+    acc += __half2float(in_h);
+
+    const float m = __half2float(__float2half_rn(acc / (float) cnt));
+    const float rstd = qsa_block_rstd<256>(m, d, D, k_eps, red);
+    const float knw = __half2float(k_norm_w[d]) + 1.0f;
+    sh_y[d] = __float2half_rn(m * rstd * knw);
+    __syncthreads();
+
+    half out_p = sh_y[d];
+    if (d < rope_r)
+    {
+        const int half_r = rope_r >> 1;
+        const bool hi = d >= half_r;
+        const int f_idx = hi ? (d - half_r) : d;
+        const int pool = pos0 / P;
+        const float fr = inv_freq[f_idx] * (float) (pool * P);
+        const half cosv = __float2half_rn(__cosf(fr) * attn_factor);
+        const half sinv = __float2half_rn(__sinf(fr) * attn_factor);
+        const half y1 = sh_y[f_idx];
+        const half y2 = sh_y[f_idx + half_r];
+        out_p = hi ? __hadd(__hmul(y2, cosv), __hmul(y1, sinv))
+                   : __hsub(__hmul(y1, cosv), __hmul(y2, sinv));
+    }
+    const int bpp = page_size / P;
+    pool_plane[((size_t) phys * bpp + pool_in_page) * D + d] = out_p;
+}
+
+// Launch 1 for seqlen > 1 (prefill / MTP verify): stage Q + RMSNorm + NEOX RoPE -> q_out,
+// and scatter raw K straight into raw_plane. Grid: (bsz * seqlen, H + 1), Block: D threads.
+__global__ __launch_bounds__(256)
+void qsa_stage_rope_raw_kernel
+(
+    const half* __restrict__ qk,
+    const half* __restrict__ q_norm_w,
+    const float* __restrict__ inv_freq,
+    const int* __restrict__ block_table,
+    const int* __restrict__ cache_seqlens,
+    half* __restrict__ q_out,
+    half* __restrict__ raw_plane,
+    int seqlen,
+    int H,
+    int D,
+    int rope_r,
+    int page_size,
+    int npr,
+    float attn_factor,
+    float q_eps
+)
+{
+    const int row = blockIdx.x;
+    const int h = blockIdx.y;
+    const int d = threadIdx.x;
+    const int b = row / seqlen;
+    const int s = row - b * seqlen;
+    const int abs_pos = cache_seqlens[b] + s;
+
+    const half in_h = qk[(size_t) (row * (H + 1) + h) * D + d];
+    if (h == H)
+    {
+        const int page = abs_pos / page_size;
+        const int poff = abs_pos - page * page_size;
+        const int phys = block_table[b * npr + page];
+        raw_plane[((size_t) phys * page_size + poff) * D + d] = in_h;
+        return;
+    }
+
+    __shared__ float red[8];
+    __shared__ half sh_y[256];
+
+    const float xf = __half2float(in_h);
+    const float rstd = qsa_block_rstd<256>(xf, d, D, q_eps, red);
+    const float nw = __half2float(q_norm_w[d]) + 1.0f;
+    sh_y[d] = __float2half_rn(xf * rstd * nw);
+    __syncthreads();
+
+    half out_v = sh_y[d];
+    if (d < rope_r)
+    {
+        const int half_r = rope_r >> 1;
+        const bool hi = d >= half_r;
+        const int f_idx = hi ? (d - half_r) : d;
+        const float fr = inv_freq[f_idx] * (float) abs_pos;
+        const float sinv = __sinf(fr) * attn_factor;
+        const float cosv = __cosf(fr) * attn_factor;
+        const float v1 = __half2float(sh_y[f_idx]);
+        const float v2 = __half2float(sh_y[f_idx + half_r]);
+        out_v = __float2half_rn(hi ? (v2 * cosv + v1 * sinv) : (v1 * cosv - v2 * sinv));
+    }
+    q_out[(size_t) (row * H + h) * D + d] = out_v;
+}
+
+// Launch 2 for seqlen > 1: rebuild touched pool blocks from raw_plane. Grid: (bsz, seqlen / P + 1), Block: D.
+__global__ __launch_bounds__(256)
+void qsa_pool_update_seqn_kernel
+(
+    const half* __restrict__ raw_plane,
+    half* __restrict__ pool_plane,
+    const half* __restrict__ k_norm_w,
+    const float* __restrict__ inv_freq,
+    const int* __restrict__ block_table,
+    const int* __restrict__ cache_seqlens,
+    int append_len,
+    int P,
+    int D,
+    int rope_r,
+    int page_size,
+    int npr,
+    float attn_factor,
+    float k_eps
+)
+{
+    const int b = blockIdx.x;
+    const int pi = blockIdx.y;
+    const int d = threadIdx.x;
+
+    const int pos0 = cache_seqlens[b];
+    const int t_end = pos0 + append_len;
+    const int pool = pos0 / P + pi;
+    const int tok0 = pool * P;
+    if (tok0 >= t_end) return;
+
+    __shared__ float red[8];
+    __shared__ half sh_y[256];
+
+    const int page = tok0 / page_size;
+    const int phys = block_table[b * npr + page];
+    const int start_off = tok0 - page * page_size;
+    const half* page_raw = raw_plane + (size_t) phys * page_size * D;
+
+    const int rem = t_end - tok0;
+    const int cnt = rem < P ? rem : P;
+    float acc = 0.0f;
+    for (int j = 0; j < P; ++j)
+    {
+        if (j < cnt)
+            acc += __half2float(page_raw[(size_t) (start_off + j) * D + d]);
+    }
+
+    const float m = __half2float(__float2half_rn(acc / (float) cnt));
+    const float rstd = qsa_block_rstd<256>(m, d, D, k_eps, red);
+    const float knw = __half2float(k_norm_w[d]) + 1.0f;
+    sh_y[d] = __float2half_rn(m * rstd * knw);
+    __syncthreads();
+
+    half out_p = sh_y[d];
+    if (d < rope_r)
+    {
+        const int half_r = rope_r >> 1;
+        const bool hi = d >= half_r;
+        const int f_idx = hi ? (d - half_r) : d;
+        const float fr = inv_freq[f_idx] * (float) tok0;
+        const half cosv = __float2half_rn(__cosf(fr) * attn_factor);
+        const half sinv = __float2half_rn(__sinf(fr) * attn_factor);
+        const half y1 = sh_y[f_idx];
+        const half y2 = sh_y[f_idx + half_r];
+        out_p = hi ? __hadd(__hmul(y2, cosv), __hmul(y1, sinv))
+                   : __hsub(__hmul(y1, cosv), __hmul(y2, sinv));
+    }
+    const int bpp = page_size / P;
+    pool_plane[((size_t) phys * bpp + (tok0 % page_size) / P) * D + d] = out_p;
+}
+
+}  // namespace
+#endif
+
+bool rdna3_qsa_update_planes
+(
+    const at::Tensor& qk,
+    const at::Tensor& q_norm_w,
+    const at::Tensor& k_norm_w,
+    const at::Tensor& inv_freq,
+    const at::Tensor& block_table,
+    const at::Tensor& cache_seqlens,
+    at::Tensor& q_out,
+    at::Tensor& raw_plane,
+    at::Tensor& pool_plane,
+    int bsz,
+    int seqlen,
+    int compress_ratio,
+    int page_size,
+    double attn_factor,
+    double q_eps,
+    double k_eps
+)
+{
+    #ifdef __HIP_PLATFORM_AMD__
+        if (!rdna3_qsa_fused_planes_enabled()) return false;
+        if (bsz <= 0 || seqlen <= 0 || compress_ratio <= 0 || page_size <= 0) return false;
+        if (page_size % compress_ratio != 0) return false;
+        if (q_out.dim() != 4) return false;
+        const int H = (int) q_out.size(2);
+        const int D = (int) q_out.size(3);
+        if (D < 32 || D > 256 || (D & 31) != 0) return false;
+        if (inv_freq.dim() != 1) return false;
+        const int rope_r = (int) inv_freq.numel() * 2;
+        if (rope_r > D || (rope_r & 1) != 0) return false;
+        if (qk.scalar_type() != at::kHalf || q_norm_w.scalar_type() != at::kHalf ||
+            k_norm_w.scalar_type() != at::kHalf || q_out.scalar_type() != at::kHalf ||
+            raw_plane.scalar_type() != at::kHalf || pool_plane.scalar_type() != at::kHalf ||
+            inv_freq.scalar_type() != at::kFloat ||
+            block_table.scalar_type() != at::kInt || cache_seqlens.scalar_type() != at::kInt)
+            return false;
+        if (!qk.is_contiguous() || !q_norm_w.is_contiguous() || !k_norm_w.is_contiguous() ||
+            !inv_freq.is_contiguous() || !block_table.is_contiguous() || !cache_seqlens.is_contiguous() ||
+            !q_out.is_contiguous() || !raw_plane.is_contiguous() || !pool_plane.is_contiguous())
+            return false;
+        if ((int) qk.size(0) != bsz * seqlen || (int) qk.size(1) != (H + 1) * D) return false;
+        if ((int) q_out.size(0) != bsz || (int) q_out.size(1) != seqlen) return false;
+        if ((int) raw_plane.size(1) != page_size || (int) raw_plane.size(2) != D) return false;
+        if ((int) pool_plane.size(1) != page_size / compress_ratio || (int) pool_plane.size(2) != D) return false;
+
+        const at::cuda::OptionalCUDAGuard device_guard(qk.device());
+        cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+        const int npr = (int) block_table.size(1);
+
+        if (seqlen == 1)
+        {
+            qsa_update_planes_seq1_kernel<<<dim3(bsz, H + 1), D, 0, stream>>>
+            (
+                (const half*) qk.data_ptr(),
+                (const half*) q_norm_w.data_ptr(),
+                (const half*) k_norm_w.data_ptr(),
+                (const float*) inv_freq.data_ptr(),
+                (const int*) block_table.data_ptr(),
+                (const int*) cache_seqlens.data_ptr(),
+                (half*) q_out.data_ptr(),
+                (half*) raw_plane.data_ptr(),
+                (half*) pool_plane.data_ptr(),
+                H, D, rope_r, compress_ratio, page_size, npr,
+                (float) attn_factor, (float) q_eps, (float) k_eps
+            );
+        }
+        else
+        {
+            const int R = bsz * seqlen;
+            qsa_stage_rope_raw_kernel<<<dim3(R, H + 1), D, 0, stream>>>
+            (
+                (const half*) qk.data_ptr(),
+                (const half*) q_norm_w.data_ptr(),
+                (const float*) inv_freq.data_ptr(),
+                (const int*) block_table.data_ptr(),
+                (const int*) cache_seqlens.data_ptr(),
+                (half*) q_out.data_ptr(),
+                (half*) raw_plane.data_ptr(),
+                seqlen, H, D, rope_r, page_size, npr,
+                (float) attn_factor, (float) q_eps
+            );
+            const int max_pools = (seqlen + compress_ratio - 1) / compress_ratio + 1;
+            qsa_pool_update_seqn_kernel<<<dim3(bsz, max_pools), D, 0, stream>>>
+            (
+                (const half*) raw_plane.data_ptr(),
+                (half*) pool_plane.data_ptr(),
+                (const half*) k_norm_w.data_ptr(),
+                (const float*) inv_freq.data_ptr(),
+                (const int*) block_table.data_ptr(),
+                (const int*) cache_seqlens.data_ptr(),
+                seqlen, compress_ratio, D, rope_r, page_size, npr,
+                (float) attn_factor, (float) k_eps
+            );
+        }
+        cuda_check(cudaPeekAtLastError());
+        return true;
+    #else
+        (void) qk; (void) q_norm_w; (void) k_norm_w; (void) inv_freq; (void) block_table;
+        (void) cache_seqlens; (void) q_out; (void) raw_plane; (void) pool_plane;
+        (void) bsz; (void) seqlen; (void) compress_ratio; (void) page_size;
+        (void) attn_factor; (void) q_eps; (void) k_eps;
+        return false;
+    #endif
+}

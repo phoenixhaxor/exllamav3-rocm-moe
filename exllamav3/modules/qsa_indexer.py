@@ -504,6 +504,8 @@ class QSAIndexer(Module):
         """
         from .attention_fn.qsa_triton import _qsa_stage_kernel, _qsa_pool_update_kernel
         from .attention_fn.mla_triton import _mla_plane_update_kernel
+        from ..ext import exllamav3_ext as ext
+        from ..util.rope import RopeStyle
         from ..util.tensor import g_tensor_cache, get_for_device
         bsz, seqlen, _ = x.shape
         dev = x.device
@@ -520,6 +522,36 @@ class QSAIndexer(Module):
         qk = self.index_qk_proj.forward(x.contiguous(), params).view(R, (H + 1) * dk)
         q = self._workspace(R, R * H * dk, torch.half, "qsa_up_q", dev) \
             .view(bsz, seqlen, H, dk)
+
+        if (
+            os.environ.get("EXL3_QSA_FUSED_PLANES", "1") != "0" and
+            x.is_cuda and
+            hasattr(ext, "qsa_update_planes") and
+            rope.rope_settings.rope_style == RopeStyle.NEOX and
+            rope.inv_freq.dim() == 1 and
+            getattr(rope, "llama_4_scaling_beta", 0.0) == 0.0 and
+            dk <= 256 and dk % 32 == 0 and
+            ext.qsa_update_planes(
+                qk,
+                self._norm_w_half("q", dev),
+                self._norm_w_half("k", dev),
+                rope.inv_freq,
+                bt,
+                seqlens,
+                q,
+                layer.raw_k,
+                layer.pooled,
+                bsz,
+                seqlen,
+                cr,
+                page_size,
+                float(rope.attn_factor),
+                float(self.q_layernorm.rms_norm_eps),
+                float(self.k_layernorm.rms_norm_eps),
+            )
+        ):
+            return q
+
         kraw = self._workspace(R, R * dk, torch.half, "qsa_up_k", dev) \
             .view(bsz, seqlen, dk)
         with torch.cuda.device(dev):
