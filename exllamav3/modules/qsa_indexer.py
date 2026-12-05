@@ -680,6 +680,7 @@ class QSAIndexer(Module):
         block_table: torch.Tensor,
         cache_seqlens_cpu: torch.Tensor,
         dense: bool = False,
+        params: dict | None = None,
     ) -> torch.Tensor:
         """
         Sparse paged attention through the gathered-GQA kernel: per-row selection over the
@@ -694,11 +695,24 @@ class QSAIndexer(Module):
         from ..cache.quant import CacheLayer_quant
         bsz, seq = q.shape[:2]
         if dense:
-            # Every position up to each row's own (the dense regime: the context is shorter than K_pad)
-            pos = cache_seqlens_cpu.to(device = q.device, dtype = torch.int).view(bsz, 1) + \
-                torch.arange(seq, device = q.device, dtype = torch.int).view(1, seq)
-            ar = torch.arange(self.k_pad(), device = q.device, dtype = torch.int).view(1, -1)
-            indices = torch.where(ar <= pos.view(-1, 1), ar, -1).contiguous()
+            # Every position up to each row's own (tight K_pad avoids KVStream overflow at small ctx)
+            max_end = int(cache_seqlens_cpu.max().item()) + seq
+            k_pad = min(self.k_pad(), max(32, ((max_end + 31) // 32) * 32))
+            if params is not None:
+                dcache = params.setdefault("_qsa_dense_indices", {})
+                dkey = (id(cache_seqlens_cpu), bsz, seq, k_pad, q.device)
+                indices = dcache.get(dkey)
+                if indices is None:
+                    pos = cache_seqlens_cpu.to(device = q.device, dtype = torch.int).view(bsz, 1) + \
+                        torch.arange(seq, device = q.device, dtype = torch.int).view(1, seq)
+                    ar = torch.arange(k_pad, device = q.device, dtype = torch.int).view(1, -1)
+                    indices = torch.where(ar <= pos.view(-1, 1), ar, -1).contiguous()
+                    dcache[dkey] = indices
+            else:
+                pos = cache_seqlens_cpu.to(device = q.device, dtype = torch.int).view(bsz, 1) + \
+                    torch.arange(seq, device = q.device, dtype = torch.int).view(1, seq)
+                ar = torch.arange(k_pad, device = q.device, dtype = torch.int).view(1, -1)
+                indices = torch.where(ar <= pos.view(-1, 1), ar, -1).contiguous()
         else:
             indices = self.select_indices_paged(layer, q_idx, block_table, cache_seqlens_cpu)
         kvs = getattr(layer, "kv_stream", None)
@@ -717,7 +731,11 @@ class QSAIndexer(Module):
                 )
             else:
                 if getattr(kvs, "compact_stage", False):
-                    (st_qk, st_qv, st_sk, st_sv), bt_st = kvs.stage_compact(block_table, cache_seqlens_cpu, seq)
+                    raw_bt = params.get("block_table") if params is not None else None
+                    bt_cpu = raw_bt if (isinstance(raw_bt, torch.Tensor) and raw_bt.device.type == "cpu") else None
+                    (st_qk, st_qv, st_sk, st_sv), bt_st = kvs.stage_compact(
+                        block_table, cache_seqlens_cpu, seq, block_table_cpu = bt_cpu, params = params
+                    )
                 else:
                     st_qk, st_qv, st_sk, st_sv = kvs.stage(block_table, cache_seqlens_cpu, seq)
                     bt_st = block_table

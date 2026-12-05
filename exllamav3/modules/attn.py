@@ -1148,7 +1148,7 @@ class Attention(Module):
             # dense attention), so short contexts also read VRAM slots instead of the host copy
             qsa_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             o = self.qsa_indexer.sparse_attend(qsa_layer, self, q, qsa_q_idx, block_table, qsa_seqlens_cpu,
-                                               dense = not qsa_sparse)
+                                               dense = not qsa_sparse, params = params)
         elif basin_layer is not None:
             basin_layer.update_kv_direct(cache_seqlens, block_table, k, v, seqlen)
             basin_layer.indexer.update_planes(basin_layer, k, block_table, basin_seqlens_cpu)
@@ -1160,8 +1160,10 @@ class Attention(Module):
                 bt_dispatch = block_table
                 if basin_layer.kv_stream is not None:
                     if getattr(basin_layer.kv_stream, "compact_stage", False):
+                        raw_bt = params.get("block_table")
+                        bt_cpu = raw_bt if (isinstance(raw_bt, torch.Tensor) and raw_bt.device.type == "cpu") else None
                         (st_qk, st_qv, st_sk, st_sv), bt_dispatch = basin_layer.kv_stream.stage_compact(
-                            block_table, basin_seqlens_cpu, seqlen
+                            block_table, basin_seqlens_cpu, seqlen, block_table_cpu = bt_cpu, params = params
                         )
                     else:
                         st_qk, st_qv, st_sk, st_sv = basin_layer.kv_stream.stage(
