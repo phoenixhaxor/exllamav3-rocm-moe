@@ -1456,6 +1456,8 @@ class Job:
                         ids, self.embeddings, ids.shape[-1]
                     )
 
+                if self.recurrent_state is not None:
+                    self.recurrent_state.replay_slot = 0
                 params = {
                     "attn_mode": "flash_attn",
                     "block_table": seq.block_index_tensor,

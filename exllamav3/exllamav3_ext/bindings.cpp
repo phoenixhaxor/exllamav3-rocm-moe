@@ -259,7 +259,11 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
 
     m.def("gated_delta_net_fused_op", &gated_delta_net_fused_op, "gated_delta_net_fused_op");
     m.def("gated_delta_net_fused_op_2", &gated_delta_net_fused_op_2, "gated_delta_net_fused_op_2");
-    m.def("cuda_recurrent_gated_delta_rule", &cuda_recurrent_gated_delta_rule, "cuda_recurrent_gated_delta_rule");
+    m.def("cuda_recurrent_gated_delta_rule", &cuda_recurrent_gated_delta_rule,
+          py::arg("mixed_qkv"), py::arg("g"), py::arg("beta"), py::arg("recurrent_state"),
+          py::arg("core_attn_out"), py::arg("num_k_heads"), py::arg("num_v_heads"),
+          py::arg("k_head_dim"), py::arg("v_head_dim"), py::arg("slots"), py::arg("history"),
+          py::arg("replay") = py::none(), py::arg("replay_snap") = py::none(), py::arg("replay_slots") = py::none());
     m.def("mamba2_dt_op", &mamba2_dt_op, "mamba2_dt_op");
     m.def("cuda_recurrent_mamba2", &cuda_recurrent_mamba2, "cuda_recurrent_mamba2");
     m.def("cuda_causal_conv1d_update", &cuda_causal_conv1d_update, "cuda_causal_conv1d_update");
@@ -280,7 +284,10 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("batched_conv_rewind", &batched_conv_rewind, py::arg("jobs"), py::arg("device_index"));
     m.def("batched_state_rewind", &batched_state_rewind, py::arg("jobs"), py::arg("device_index"));
     py::class_<StateReplayJob>(m, "StateReplayJob")
-        .def(py::init<uintptr_t, uintptr_t, int, int, int, int>());
+        .def(py::init<uintptr_t, uintptr_t, int, int, int, int, uintptr_t>(),
+             py::arg("state"), py::arg("replay"), py::arg("accepted"),
+             py::arg("num_k_heads"), py::arg("num_v_heads"), py::arg("tok_bytes"),
+             py::arg("snap") = 0);
     m.def("batched_state_replay", &batched_state_replay, py::arg("jobs"), py::arg("device_index"));
 
     m.def("argmax_sample", &argmax_sample, "argmax_sample");

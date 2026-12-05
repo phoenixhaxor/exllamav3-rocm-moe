@@ -164,7 +164,17 @@ py::class_<BC_GatedDeltaNetSplit, std::shared_ptr<BC_GatedDeltaNetSplit>>(m, "BC
     py::arg("z_xh"),
     py::arg("o_xh")
 )
-.def("run_bszN", &BC_GatedDeltaNetSplit::run_bszN)
+.def("run_bszN", &BC_GatedDeltaNetSplit::run_bszN,
+    py::arg("x"),
+    py::arg("y"),
+    py::arg("conv_state"),
+    py::arg("recurrent_state"),
+    py::arg("slots"),
+    py::arg("history"),
+    py::arg("replay"),
+    py::arg("replay_snap") = py::none(),
+    py::arg("replay_slots") = py::none()
+)
 .def("set_qkvz_bundle", &BC_GatedDeltaNetSplit::set_qkvz_bundle,
     py::arg("ptrs_trellis"),
     py::arg("ptrs_suh"),

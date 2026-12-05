@@ -61,6 +61,8 @@ def prepare_for_recurrence(input_ids: torch.Tensor, params: dict, model) -> torc
     # Create slot index tensor
     if rs is not None:
         params["recurrent_slots"] = _get_slot_tensor(tuple(r.slot for r in rs))
+        if params.get("recurrent_history"):
+            params["replay_slots"] = _get_slot_tensor(tuple(getattr(r, "replay_slot", i) for i, r in enumerate(rs)))
 
 
 def advance_recurrent_states(input_ids: torch.Tensor, params: dict, model):

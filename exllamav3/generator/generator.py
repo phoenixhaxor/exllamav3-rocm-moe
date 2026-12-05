@@ -45,6 +45,7 @@ _decode_share = float(os.environ.get("EXL3_DECODE_SHARE", 0.5))
 # than they win
 _mtp_batch_min = int(os.environ.get("EXL3_MTP_BATCH_MIN", 0))
 _mtp_batch_drafts = int(os.environ.get("EXL3_MTP_BATCH_DRAFTS", 0))
+_mtp_batch_off_min = int(os.environ.get("EXL3_MTP_BATCH_OFF_MIN", 0))
 # Prompt lookup beside other jobs (EXL3_MTP_LOOKUP_BATCH=1): a job whose suffix recurs earlier in its context drafts the
 # earlier copy's continuation in place of its MTP draft. The verify window is one width for the whole batch, so the
 # other rows are padded; the lookup is used when its rows add at least half as many draft tokens as the padding adds
@@ -942,6 +943,18 @@ class Generator:
         return self.draft_ids_pinned[:, :window]
 
 
+    def _gdn_replay_cap(self) -> int:
+        c = getattr(self, "cache", None)
+        if c is None or not hasattr(c, "get_all_recurrent_layers"):
+            return 0
+        caps = [
+            getattr(l, "replay_slots_cap", 0)
+            for l in c.get_all_recurrent_layers().values()
+            if getattr(l, "replay_slots_cap", 0) > 0
+        ]
+        return min(caps) if caps else 0
+
+
     def iterate_draftmodel_mtp_gen(self, results: list):
 
         self._draft_conf_round = None
@@ -991,6 +1004,10 @@ class Generator:
             mtp_hidden_list.append(job.mtp_last_hidden)
         temp_hidden = torch.cat(mtp_hidden_list, dim = 0)
         window = self.num_draft_tokens
+        replay_cap = self._gdn_replay_cap()
+        if (_mtp_batch_off_min and batch_size >= _mtp_batch_off_min) or (replay_cap and batch_size > replay_cap):
+            self._carry_round = temp_hidden
+            return None
         if _mtp_batch_min and batch_size >= _mtp_batch_min:
             if _mtp_batch_drafts <= 0:
                 self._carry_round = temp_hidden
@@ -1196,6 +1213,9 @@ class Generator:
             return draft_tokens
         jobs = [job for job in self.active_jobs if job.is_prefill_done()]
         if len(jobs) < 2:
+            return draft_tokens
+        replay_cap = self._gdn_replay_cap()
+        if (_mtp_batch_off_min and len(jobs) >= _mtp_batch_off_min) or (replay_cap and len(jobs) > replay_cap):
             return draft_tokens
         w = draft_tokens.shape[-1] if draft_tokens is not None else 0
         thresh = max(self.lookup_thresh, self.mtp_lookup_min)
@@ -1739,6 +1759,10 @@ class Generator:
         batch_states = None
         if self.recurrent_cache is not None:
             batch_states = [job.recurrent_state for job in batch_jobs]
+            if draft_tokens is not None:
+                for r_idx, st in enumerate(batch_states):
+                    if st is not None:
+                        st.replay_slot = r_idx
 
         # GPU workload is scheduled here, so launch any sampling filters that can run in the background
         for job in batch_jobs:

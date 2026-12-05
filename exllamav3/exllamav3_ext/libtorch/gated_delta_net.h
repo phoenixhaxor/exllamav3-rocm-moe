@@ -336,6 +336,8 @@ struct BC_GatedDeltaNetSplit
         const at::Tensor& slots,
         bool history,
         const c10::optional<at::Tensor>& replay,
+        const c10::optional<at::Tensor>& replay_snap,
+        const c10::optional<at::Tensor>& replay_slots,
         Slot& s,
         Graph* graph
     );
@@ -348,7 +350,9 @@ struct BC_GatedDeltaNetSplit
         at::Tensor& recurrent_state,
         const at::Tensor& slots,
         bool history,
-        const c10::optional<at::Tensor>& replay
+        const c10::optional<at::Tensor>& replay,
+        const c10::optional<at::Tensor>& replay_snap = c10::nullopt,
+        const c10::optional<at::Tensor>& replay_slots = c10::nullopt
     );
 };
 

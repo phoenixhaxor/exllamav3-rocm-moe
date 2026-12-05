@@ -102,6 +102,8 @@ def gated_delta_rule_fn(
     params: dict = None,
     channelwise_g: bool = False,
     replay: torch.Tensor | None = None,
+    replay_snap: torch.Tensor | None = None,
+    replay_slots: torch.Tensor | None = None,
 ):
     if params is None:
         params = {}
@@ -222,6 +224,8 @@ def gated_delta_rule_fn(
             recurrent_slots,
             history,
             replay if history else None,
+            replay_snap if history else None,
+            replay_slots if (history and replay_snap is not None) else None,
         )
 
     return core_attn_out

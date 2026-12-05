@@ -230,6 +230,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
     const at::Tensor& slots,
     bool history,
     const c10::optional<at::Tensor>& replay,
+    const c10::optional<at::Tensor>& replay_snap,
+    const c10::optional<at::Tensor>& replay_slots,
     Slot& s,
     Graph* graph
 )
@@ -293,7 +295,7 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
         (
             x, ba_weight_t, ba_bias, s.ba, s.qkv, conv_state, slots, conv1d_weight, conv1d_bias, s.conv_out,
             dt_bias, a_log, beta_scale, recurrent_state, s.core_attn_out,
-            num_k_heads, num_v_heads, k_head_dim, v_head_dim, history, replay,
+            num_k_heads, num_v_heads, k_head_dim, v_head_dim, history, replay, replay_snap, replay_slots,
             gnorm_path ? c10::optional<at::Tensor>(o_proj->suh) : c10::nullopt,
             gnorm_path ? c10::optional<at::Tensor>(norm->weight) : c10::nullopt,
             gnorm_path ? c10::optional<at::Tensor>(s.z) : c10::nullopt,
@@ -345,6 +347,8 @@ void BC_GatedDeltaNetSplit::run_bszN_gr
             slots,
             history,
             replay,
+            replay_snap,
+            replay_slots,
             graph
         );
     }
@@ -370,7 +374,9 @@ void BC_GatedDeltaNetSplit::run_bszN
     at::Tensor& recurrent_state,
     const at::Tensor& slots,
     bool history,
-    const c10::optional<at::Tensor>& replay
+    const c10::optional<at::Tensor>& replay,
+    const c10::optional<at::Tensor>& replay_snap,
+    const c10::optional<at::Tensor>& replay_slots
 )
 {
     py::gil_scoped_release release;
@@ -388,7 +394,7 @@ void BC_GatedDeltaNetSplit::run_bszN
     static const bool nograph = graph_disabled_for("gdn");
     if (nograph || (history && replay.has_value()) || s.graph->disabled || (!s.graph->ready && !s.graph->ready_to_record))
     {
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, history, replay, s, nullptr);
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, history, replay, replay_snap, replay_slots, s, nullptr);
         s.graph->ready_to_record = true;
         s.graph_state_size = (int) conv_state.size(2);
         s.graph_hist_stride = (int) recurrent_state.size(1);
@@ -401,14 +407,14 @@ void BC_GatedDeltaNetSplit::run_bszN
     if ((int) conv_state.size(2) != s.graph_state_size ||
         (int) recurrent_state.size(1) != s.graph_hist_stride)
     {
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, history, c10::nullopt, s, nullptr);
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, history, c10::nullopt, c10::nullopt, c10::nullopt, s, nullptr);
         return;
     }
 
     if (!s.graph->ready)
     {
         s.graph->capture_begin();
-        run_bszN_gr(x, y, conv_state, recurrent_state, slots, history, c10::nullopt, s, s.graph.get());
+        run_bszN_gr(x, y, conv_state, recurrent_state, slots, history, c10::nullopt, c10::nullopt, c10::nullopt, s, s.graph.get());
         s.graph->capture_end();
     }
 

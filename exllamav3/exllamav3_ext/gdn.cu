@@ -463,7 +463,14 @@ struct GdnReplay
     char* buf;                      // [num_slots, tokens, tok_bytes], null: no replay
     int tokens;
     int tok_bytes;
+    float* snap;                    // [num_slots, nv, 128, 128] optional separate snapshot pool; null: legacy [state_slot, 1]
+    const int* r_slots;             // optional [bsz] replay slot index; null -> (snap ? bi : state_slot)
 };
+
+__device__ __forceinline__ int gdn_replay_slot(const GdnReplay& r, int bi, int state_slot)
+{
+    return r.r_slots ? r.r_slots[bi] : (r.snap ? bi : state_slot);
+}
 
 __device__ __forceinline__ char* gdn_replay_row(const GdnReplay& r, int slot, int s)
 {
@@ -783,6 +790,9 @@ void cuda_recurrent_gated_delta_rule_kernel_128
     __shared__ float sh_dot2[SUBK][HEAD_DIM];
     __shared__ float sh_g[CHANNELWISE ? HEAD_DIM : 1];
 
+    const bool rp_pass = save_history && !CHANNELWISE && replay.buf != nullptr;
+    const int r_slot = rp_pass ? gdn_replay_slot(replay, bi, state_slot) : state_slot;
+
     for (int s = 0; s < seqlen; ++s)
     {
         const bfloat16* gl_q = mixed_qkv + k_head * HEAD_DIM;
@@ -792,7 +802,7 @@ void cuda_recurrent_gated_delta_rule_kernel_128
 
         float* gl_rs_r;
         float* gl_rs_w;
-        const bool rp = save_history && !CHANNELWISE && replay.buf != nullptr;
+        const bool rp = rp_pass;
         if (rp)
         {
             gl_rs_r = final_state + head * HEAD_STATE_SIZE;
@@ -850,7 +860,7 @@ void cuda_recurrent_gated_delta_rule_kernel_128
 
         if (rp && bt == 0)
         {
-            char* row = gdn_replay_row(replay, state_slot, s);
+            char* row = gdn_replay_row(replay, r_slot, s);
             if (head % group == 0 && v_chunk == 0) ((float*) row)[k_head * HEAD_DIM + t] = k;
             if (t < V_CHUNK_DIM)
                 ((bfloat16*) (row + num_k_heads * HEAD_DIM * 4))[head * HEAD_DIM + v_start + t] = gl_v[t];
@@ -897,11 +907,14 @@ void cuda_recurrent_gated_delta_rule_kernel_128
             float* sh_q_rd = sh_q + bt * BTS;
             float* rs_r = gl_rs_r + v_start + t + bt * BTS * HEAD_DIM;
             float* rs_w = gl_rs_w + v_start + t + bt * BTS * HEAD_DIM;
-            // Replay: the state this pass starts from is the snapshot, [slot, 1]
-            float* rs_snap = (rp && s == 0) ? rs_r + state_size : nullptr;
+            // Replay: the state this pass starts from is the snapshot ([state_slot, 1] or separate replay.snap)
+            float* snap_base = replay.snap
+                ? (replay.snap + (size_t) r_slot * state_size + (size_t) head * HEAD_STATE_SIZE + v_start + t + bt * BTS * HEAD_DIM)
+                : (rs_r + state_size);
+            float* rs_snap = (rp && s == 0) ? snap_base : nullptr;
             if (rp && bt == 0 && t == 0)
             {
-                float* rg = (float*) (gdn_replay_row(replay, state_slot, s) + num_k_heads * HEAD_DIM * 4 + num_v_heads * HEAD_DIM * 2);
+                float* rg = (float*) (gdn_replay_row(replay, r_slot, s) + num_k_heads * HEAD_DIM * 4 + num_v_heads * HEAD_DIM * 2);
                 rg[head] = g_h;
                 rg[num_v_heads + head] = beta_h;
             }
@@ -1008,10 +1021,12 @@ void cuda_recurrent_gated_delta_rule_kernel_128_reg
     #pragma unroll
     for (int i = 0; i < BTS; ++i) st[i] = slot_state[col_off + (size_t) i * HEAD_DIM];
     const bool rp = save_history && replay.buf != nullptr;
+    const int r_slot = rp ? gdn_replay_slot(replay, bi, state_slot) : state_slot;
     if (rp)
     {
+        float* snap_dst = replay.snap ? (replay.snap + (size_t) r_slot * state_size) : (slot_state + state_size);
         #pragma unroll
-        for (int i = 0; i < BTS; ++i) slot_state[state_size + col_off + (size_t) i * HEAD_DIM] = st[i];
+        for (int i = 0; i < BTS; ++i) snap_dst[col_off + (size_t) i * HEAD_DIM] = st[i];
     }
 
     for (int s = 0; s < seqlen; ++s)
@@ -1059,7 +1074,7 @@ void cuda_recurrent_gated_delta_rule_kernel_128_reg
 
         const float g_h = __expf(g[head]);
         const float beta_h = __bfloat162float(beta[head]);
-        if (rp) gdn_replay_store(replay, state_slot, s, num_k_heads, num_v_heads, head, k_head, group, v_start, tid, bt, t,
+        if (rp) gdn_replay_store(replay, r_slot, s, num_k_heads, num_v_heads, head, k_head, group, v_start, tid, bt, t,
                                  sh_k, gl_v, g_h, beta_h);
         float dot1 = 0.0f;
         #pragma unroll
@@ -1110,6 +1125,8 @@ void cuda_recurrent_gated_delta_rule_gr
     const c10::optional<at::Tensor>& slots,
     bool history,
     const c10::optional<at::Tensor>& replay,
+    const c10::optional<at::Tensor>& replay_snap,
+    const c10::optional<at::Tensor>& replay_slots,
     Graph* graph
 )
 {
@@ -1144,22 +1161,52 @@ void cuda_recurrent_gated_delta_rule_gr
                 "g must be [bsz, seqlen, num_v_heads]");
     TORCH_CHECK(beta.dim() == 3 && beta.size(0) == bsz && beta.size(1) == seqlen && beta.size(2) == num_v_heads,
                 "beta must be [bsz, seqlen, num_v_heads]");
+    const bool sep_snap = replay_snap.has_value();
     TORCH_CHECK(recurrent_state.dim() == 5 &&
                 recurrent_state.size(0) >= (slots.has_value() ? 1 : bsz) &&
-                recurrent_state.size(1) >= (use_replay ? 2 : history ? seqlen : 1) &&
+                recurrent_state.size(1) >= (use_replay ? (sep_snap ? 1 : 2) : history ? seqlen : 1) &&
                 recurrent_state.size(2) == num_v_heads &&
                 recurrent_state.size(3) == k_head_dim &&
                 recurrent_state.size(4) == v_head_dim,
                 "recurrent_state must be [num_slots, max_history + 1, num_v_heads, k_head_dim, v_head_dim]");
-    GdnReplay rp = { nullptr, 0, 0 };
+    GdnReplay rp = { nullptr, 0, 0, nullptr, nullptr };
     if (use_replay)
     {
         TORCH_CHECK(k_head_dim == 128 && v_head_dim == 128 && !channelwise, "replay rewind: 128x128 heads, per-head decay only");
-        TORCH_CHECK(replay->dim() == 3 && replay->size(0) == recurrent_state.size(0) && replay->size(1) >= seqlen &&
+        TORCH_CHECK(replay->dim() == 3 &&
+                    replay->size(0) >= bsz &&
+                    replay->size(1) >= seqlen &&
                     replay->size(2) == num_k_heads * 128 * 4 + num_v_heads * 128 * 2 + num_v_heads * 8 &&
                     replay->dtype() == at::kByte && replay->is_contiguous(),
                     "replay must be uint8 [num_slots, >= seqlen, row bytes]");
-        rp = { (char*) replay->data_ptr(), (int) replay->size(1), (int) replay->size(2) };
+        if (sep_snap)
+        {
+            TORCH_CHECK(replay_snap->dim() == 4 &&
+                        replay_snap->size(0) == replay->size(0) &&
+                        replay_snap->size(1) == num_v_heads &&
+                        replay_snap->size(2) == 128 &&
+                        replay_snap->size(3) == 128 &&
+                        replay_snap->is_contiguous(),
+                        "replay_snap must be float [replay_cap, num_v_heads, 128, 128]");
+            TORCH_CHECK_DTYPE(*replay_snap, kFloat);
+            if (replay_slots.has_value())
+            {
+                TORCH_CHECK(replay_slots->dim() == 1 && replay_slots->size(0) == bsz &&
+                            replay_slots->device() == mixed_qkv.device(),
+                            "replay_slots must be [bsz] int on mixed_qkv device");
+                TORCH_CHECK_DTYPE(*replay_slots, kInt);
+            }
+            rp = {
+                (char*) replay->data_ptr(), (int) replay->size(1), (int) replay->size(2),
+                (float*) replay_snap->data_ptr(), (const int*) OPTPTR(replay_slots)
+            };
+        }
+        else
+        {
+            TORCH_CHECK(replay->size(0) == recurrent_state.size(0),
+                        "replay must match recurrent_state slots when replay_snap is omitted");
+            rp = { (char*) replay->data_ptr(), (int) replay->size(1), (int) replay->size(2), nullptr, nullptr };
+        }
     }
     TORCH_CHECK(core_attn_out.dim() == 4 &&
                 core_attn_out.size(0) == bsz &&
@@ -1295,12 +1342,14 @@ void cuda_recurrent_gated_delta_rule
     int v_head_dim,
     const c10::optional<at::Tensor>& slots,
     bool history,
-    const c10::optional<at::Tensor>& replay
+    const c10::optional<at::Tensor>& replay,
+    const c10::optional<at::Tensor>& replay_snap,
+    const c10::optional<at::Tensor>& replay_slots
 )
 {
     cuda_recurrent_gated_delta_rule_gr(
         mixed_qkv, g, beta, recurrent_state, core_attn_out,
-        num_k_heads, num_v_heads, k_head_dim, v_head_dim, slots, history, replay, nullptr);
+        num_k_heads, num_v_heads, k_head_dim, v_head_dim, slots, history, replay, replay_snap, replay_slots, nullptr);
 }
 
 // Mamba2 decode helper for the BC graph: reads the in_proj output [z, xBC, dt] (float, row
@@ -1523,7 +1572,7 @@ void cuda_recurrent_mamba2_gr
         slots_ptr,                              \
         history_stride,                         \
         (const float*) D.data_ptr(),            \
-        GdnReplay { nullptr, 0, 0 }
+        GdnReplay { nullptr, 0, 0, nullptr, nullptr }
 
     // recurrent_state is kernel param 3 and slots is param 12, patched when running in a graph
     #define LAUNCH_RULE(...)                                                              \
@@ -2334,7 +2383,7 @@ void batched_state_replay_kernel(StateReplayJobBatch batch)
     const int bt = tid >> 5;
 
     float* cur = (float*) j.state;
-    const float* snap = cur + state_size;
+    const float* snap = j.snap ? (const float*) j.snap : (cur + state_size);
 
     __shared__ float sh_k[HEAD_DIM];
     __shared__ float sh_dot1[NSUB][32];
@@ -2725,10 +2774,12 @@ void gdn_core_stage2_kernel
     #pragma unroll
     for (int i = 0; i < BTS; ++i) st[i] = slot_state[col_off + (size_t) i * HEAD_DIM];
     const bool rp = save_history && a.replay.buf != nullptr;
+    const int r_slot = rp ? gdn_replay_slot(a.replay, bi, state_slot) : state_slot;
     if (rp)
     {
+        float* snap_dst = a.replay.snap ? (a.replay.snap + (size_t) r_slot * state_size) : (slot_state + state_size);
         #pragma unroll
-        for (int i = 0; i < BTS; ++i) slot_state[state_size + col_off + (size_t) i * HEAD_DIM] = st[i];
+        for (int i = 0; i < BTS; ++i) snap_dst[col_off + (size_t) i * HEAD_DIM] = st[i];
     }
 
     for (int s = 0; s < seqlen; ++s)
@@ -2779,7 +2830,7 @@ void gdn_core_stage2_kernel
         const float gv = -softplus(av + dt_bias_h) * a_exp_h;
         const float g_h = __expf(gv);
         const float beta_h = __bfloat162float(trunc_bf16(_sigmoid_fast_exp(bv) * a.beta_scale));
-        if (rp) gdn_replay_store(a.replay, state_slot, s, num_k_heads, num_v_heads, head, k_head, group, v_start, tid, bt, t,
+        if (rp) gdn_replay_store(a.replay, r_slot, s, num_k_heads, num_v_heads, head, k_head, group, v_start, tid, bt, t,
                                  sh_k, gl_v, g_h, beta_h);
         float dot1 = 0.0f;
         #pragma unroll
@@ -2875,6 +2926,8 @@ bool gdn_core_mk
     int v_head_dim,
     bool history,
     const c10::optional<at::Tensor>& replay,    // replay rewind buffer (history pass), see GdnReplay
+    const c10::optional<at::Tensor>& replay_snap,
+    const c10::optional<at::Tensor>& replay_slots,
     const c10::optional<at::Tensor>& o_suh,     // o_proj suh: also write its input transform (gated RMSNorm)
     const c10::optional<at::Tensor>& gn_w,      // [128] bf16 or float
     const c10::optional<at::Tensor>& gn_g,      // gate z, [B, S, H, 128] bf16 or float
@@ -2897,9 +2950,25 @@ bool gdn_core_mk
         if (qkv.dtype() != at::kFloat || !qkv.is_contiguous() || !x.is_contiguous()) return false;
         if (F != 2 * num_k_heads * k_head_dim + num_v_heads * v_head_dim) return false;
         const bool use_replay = history && replay.has_value();
+        const bool sep_snap = use_replay && replay_snap.has_value();
         if (graph && use_replay) return false;
         if (history && !use_replay && recurrent_state.size(1) < S) return false;
-        if (use_replay && (replay->size(1) < S || recurrent_state.size(1) < 2)) return false;
+        if (use_replay)
+        {
+            if (replay->size(0) < B || replay->size(1) < S) return false;
+            if (sep_snap)
+            {
+                if (recurrent_state.size(1) < 1) return false;
+                if (replay_snap->dim() != 4 || replay_snap->size(0) != replay->size(0) ||
+                    replay_snap->size(1) != num_v_heads || replay_snap->size(2) != 128 || replay_snap->size(3) != 128 ||
+                    !replay_snap->is_contiguous() || replay_snap->dtype() != at::kFloat) return false;
+                if (replay_slots.has_value() &&
+                    (replay_slots->dim() != 1 || replay_slots->size(0) != B ||
+                     replay_slots->dtype() != at::kInt || replay_slots->device() != x.device())) return false;
+            }
+            else if (recurrent_state.size(1) < 2 || replay->size(0) != recurrent_state.size(0))
+                return false;
+        }
         TORCH_CHECK(ba.numel() == (int64_t) B * S * 2 * num_v_heads, "gdn_core_mk: bad ba scratch");
         TORCH_CHECK(conv_out.numel() == (int64_t) B * S * F, "gdn_core_mk: bad conv_out");
 
@@ -2948,8 +3017,12 @@ bool gdn_core_mk
         a.num_v_heads = num_v_heads;
         a.scale = 1.0f / sqrtf((float) k_head_dim);
         a.history_stride = (int) recurrent_state.size(1);
-        a.replay = use_replay ? GdnReplay { (char*) replay->data_ptr(), (int) replay->size(1), (int) replay->size(2) }
-                              : GdnReplay { nullptr, 0, 0 };
+        a.replay = use_replay
+            ? (sep_snap
+                ? GdnReplay { (char*) replay->data_ptr(), (int) replay->size(1), (int) replay->size(2),
+                              (float*) replay_snap->data_ptr(), (const int*) OPTPTR(replay_slots) }
+                : GdnReplay { (char*) replay->data_ptr(), (int) replay->size(1), (int) replay->size(2), nullptr, nullptr })
+            : GdnReplay { nullptr, 0, 0, nullptr, nullptr };
 
         // o_proj input transform epilogue: claims the RDNA3 input workspace for (core_attn_out, o_suh) so
         // the following exl3_gemm_gnorm_gr launch skips its input kernel (safe inside HIP graphs too since
