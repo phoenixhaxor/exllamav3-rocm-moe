@@ -478,8 +478,28 @@ void gr_finalize_kernel
 // wave per (column quad, stream) with the per-stream gates combined through LDS. 154 -> 26 us per
 // site at one row (Qwen3.8-Flash-Next, 13 MB of fp16 tables per site).
 #ifdef __HIP_PLATFORM_AMD__
-#define GR3_MAX_R 8
+#define GR3_MAX_R_CAP 32
 namespace gr3 {
+
+__device__ __forceinline__ float dot4_s8_f4(int32_t w, float4 s, float a)
+{
+    uint32_t uw = (uint32_t) w;
+    a = fmaf(s.x, (float)(int8_t)(uw),       a);
+    a = fmaf(s.y, (float)(int8_t)(uw >> 8),  a);
+    a = fmaf(s.z, (float)(int8_t)(uw >> 16), a);
+    a = fmaf(s.w, (float)(int8_t)(uw >> 24), a);
+    return a;
+}
+
+__device__ __forceinline__ float4 accum_s8x4_f(int32_t w, float t, float4 g)
+{
+    uint32_t uw = (uint32_t) w;
+    g.x = fmaf(t, (float)(int8_t)(uw),       g.x);
+    g.y = fmaf(t, (float)(int8_t)(uw >> 8),  g.y);
+    g.z = fmaf(t, (float)(int8_t)(uw >> 16), g.z);
+    g.w = fmaf(t, (float)(int8_t)(uw >> 24), g.w);
+    return g;
+}
 
 template <int NCH>
 __global__ __launch_bounds__(256)
@@ -544,8 +564,8 @@ void finalize_kernel(const float* __restrict__ streams, const float* __restrict_
                      const int M, const int D, const int R, const float rms_eps)
 {
     constexpr int H = 4, QPB = 2, LR = NIT * 64;
-    __shared__ float ts[GR3_MAX_R * LR];
-    __shared__ float rmr[GR3_MAX_R * H];
+    extern __shared__ float ts[];
+    __shared__ float rmr[GR3_MAX_R_CAP * H];
     __shared__ float4 gs[QPB][H];
     for (int i = threadIdx.x; i < R * H; i += 256)
     {
@@ -636,27 +656,206 @@ bool launch(const float* s_p, const half* fn_p, const half* up_p, const half* w_
             void* mixed_p, bool hout, int R, int M, int D, int LR, float rms_eps, cudaStream_t stream)
 {
     static const bool enabled = !(std::getenv("EXL3_GR3") && std::getenv("EXL3_GR3")[0] == '0');
-    if (!enabled || R > GR3_MAX_R || LR % 64 || LR > 1024 || D % 256) return false;
+    const int max_r = std::min(GR3_MAX_R_CAP, 8192 / LR);
+    if (!enabled || R > max_r || LR % 64 || LR > 1024 || D % 256) return false;
     const int nch = D / 256, nit = LR / 64;
-    if (!(nch == 10 || nch == 16 || nch == 20) || !(nit == 5 || nit == 8 || nit == 16)) return false;
+    if (!(nch == 8 || nch == 10 || nch == 16 || nch == 20) || !(nit == 4 || nit == 5 || nit == 8 || nit == 16)) return false;
     const int grid_a = (M + 1) / 2 + 1;
     switch (nch)
     {
+        case 8:  dots_kernel<8><<<grid_a, 256, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
         case 10: dots_kernel<10><<<grid_a, 256, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
         case 16: dots_kernel<16><<<grid_a, 256, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
         case 20: dots_kernel<20><<<grid_a, 256, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
     }
     const int grid_c = D / 4 / 2;
+    const size_t smem = (size_t) R * LR * sizeof(float);
     #define GR3_FIN(NIT) \
-        if (hout) finalize_kernel<NIT, true><<<grid_c, 256, 0, stream>>>(s_p, dots_p, post_p, up_p, w_p, mixed_p, M, D, R, rms_eps); \
-        else      finalize_kernel<NIT, false><<<grid_c, 256, 0, stream>>>(s_p, dots_p, post_p, up_p, w_p, mixed_p, M, D, R, rms_eps);
+        if (hout) finalize_kernel<NIT, true><<<grid_c, 256, smem, stream>>>(s_p, dots_p, post_p, up_p, w_p, mixed_p, M, D, R, rms_eps); \
+        else      finalize_kernel<NIT, false><<<grid_c, 256, smem, stream>>>(s_p, dots_p, post_p, up_p, w_p, mixed_p, M, D, R, rms_eps);
     switch (nit)
     {
+        case 4:  GR3_FIN(4) break;
         case 5:  GR3_FIN(5) break;
         case 8:  GR3_FIN(8) break;
         case 16: GR3_FIN(16) break;
     }
     #undef GR3_FIN
+    cuda_check(cudaPeekAtLastError());
+    return true;
+}
+
+template <int NCH>
+__global__ __launch_bounds__(256)
+void dots_i8_kernel(const float* __restrict__ streams, const int8_t* __restrict__ fn, const float* __restrict__ fn_scale,
+                    float* __restrict__ dots, const int M, const int D, const int R)
+{
+    constexpr int H = 4;
+    const int w = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int h = w & 3;
+    const int nb = (M + 1) / 2;
+    if ((int) blockIdx.x >= nb)
+    {
+        for (int r = w >> 2; r < R; r += 2)
+        {
+            const float4* s4 = (const float4*) (streams + ((size_t) r * H + h) * D);
+            float a = 0.0f;
+            for (int c = lane; c < D / 4; c += 32)
+            {
+                const float4 s = s4[c];
+                a = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, a))));
+            }
+            for (int o = 16; o > 0; o >>= 1) a += __shfl_xor(a, o);
+            if (lane == 0) dots[((size_t) r * (M + 1) + M) * H + h] = a;
+        }
+        return;
+    }
+    const int j = blockIdx.x * 2 + (w >> 2);
+    if (j >= M) return;
+    const int4* f16 = (const int4*) (fn + ((size_t) j * H + h) * D);
+    const float fsc = fn_scale[(size_t) j * H + h];
+    int4 f[NCH / 2];
+    #pragma unroll
+    for (int k = 0; k < NCH / 2; ++k) f[k] = f16[lane + 32 * k];
+    for (int r = 0; r < R; ++r)
+    {
+        const float4* s4 = (const float4*) (streams + ((size_t) r * H + h) * D);
+        float a = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < NCH / 2; ++k)
+        {
+            const int c16 = lane + 32 * k;
+            a = dot4_s8_f4(f[k].x, s4[4 * c16 + 0], a);
+            a = dot4_s8_f4(f[k].y, s4[4 * c16 + 1], a);
+            a = dot4_s8_f4(f[k].z, s4[4 * c16 + 2], a);
+            a = dot4_s8_f4(f[k].w, s4[4 * c16 + 3], a);
+        }
+        for (int o = 16; o > 0; o >>= 1) a += __shfl_xor(a, o);
+        if (lane == 0) dots[((size_t) r * (M + 1) + j) * H + h] = a * fsc;
+    }
+}
+
+template <int NIT, bool HALF_OUT>
+__global__ __launch_bounds__(256)
+void finalize_i8_kernel(const float* __restrict__ streams, const float* __restrict__ dots, float* __restrict__ post,
+                        const int8_t* __restrict__ upt, const float* __restrict__ up_scale, const half* __restrict__ w,
+                        void* __restrict__ mixed, const int M, const int D, const int R, const float rms_eps)
+{
+    constexpr int H = 4, QPB = 2, LR = NIT * 64;
+    extern __shared__ float ts[];
+    __shared__ float rmr[GR3_MAX_R_CAP * H];
+    __shared__ float4 gs[QPB][H];
+    for (int i = threadIdx.x; i < R * H; i += 256)
+    {
+        const int r = i / H, h = i % H;
+        rmr[i] = rsqrtf(dots[((size_t) r * (M + 1) + M) * H + h] / (float) D + rms_eps);
+    }
+    __syncthreads();
+    {
+        const float inv_h = 1.0f / (float) H;
+        for (int idx = threadIdx.x; idx < R * LR; idx += 256)
+        {
+            const int r = idx / LR, i = idx % LR;
+            const float4 d = *(const float4*) (dots + ((size_t) r * (M + 1) + i) * H);
+            float v = rmr[r * H] * d.x + rmr[r * H + 1] * d.y + rmr[r * H + 2] * d.z + rmr[r * H + 3] * d.w;
+            v *= inv_h;
+            ts[idx] = v * sigmoidf_(v);
+        }
+        if (post && blockIdx.x == 0)
+            for (int i = threadIdx.x; i < R * H; i += 256)
+            {
+                const int r = i / H, h = i % H;
+                const float4 d = *(const float4*) (dots + ((size_t) r * (M + 1) + LR + h) * H);
+                const float v = rmr[r * H] * d.x + rmr[r * H + 1] * d.y + rmr[r * H + 2] * d.z + rmr[r * H + 3] * d.w;
+                post[i] = 2.0f * sigmoidf_(v * inv_h);
+            }
+    }
+    __syncthreads();
+    const int wv = threadIdx.x >> 5, lane = threadIdx.x & 31;
+    const int q = wv >> 2, h = wv & 3;
+    const int c = blockIdx.x * QPB + q;
+    const int D4 = D / 4;
+    int2 u[NIT];
+    #pragma unroll
+    for (int it = 0; it < NIT; ++it)
+        u[it] = *(const int2*) (upt + (((size_t) h * D4 + c) * LR + it * 64 + lane * 2) * 4);
+    const float4 usc = ((const float4*) (up_scale + (size_t) h * D))[c];
+    const float inv_h = 1.0f / (float) H;
+    for (int r = 0; r < R; ++r)
+    {
+        float4 g = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int it = 0; it < NIT; ++it)
+        {
+            const int i0 = it * 64 + lane * 2;
+            const float t0 = ts[r * LR + i0], t1 = ts[r * LR + i0 + 1];
+            g = accum_s8x4_f(u[it].x, t0, g);
+            g = accum_s8x4_f(u[it].y, t1, g);
+        }
+        for (int o = 16; o > 0; o >>= 1)
+        {
+            g.x += __shfl_xor(g.x, o); g.y += __shfl_xor(g.y, o);
+            g.z += __shfl_xor(g.z, o); g.w += __shfl_xor(g.w, o);
+        }
+        if (lane == 0)
+        {
+            g.x *= usc.x; g.y *= usc.y; g.z *= usc.z; g.w *= usc.w;
+            const float4 sv = ((const float4*) (streams + ((size_t) r * H + h) * D))[c];
+            const half2* wq = (const half2*) (w + (size_t) h * D + 4 * c);
+            const float2 w0 = __half22float2(wq[0]), w1 = __half22float2(wq[1]);
+            const float coef = rmr[r * H + h] * inv_h;
+            gs[q][h] = make_float4(sigmoidf_(g.x) * coef * w0.x * sv.x, sigmoidf_(g.y) * coef * w0.y * sv.y,
+                                   sigmoidf_(g.z) * coef * w1.x * sv.z, sigmoidf_(g.w) * coef * w1.y * sv.w);
+        }
+        __syncthreads();
+        if (h == 0 && lane == 0)
+        {
+            float4 o = gs[q][0];
+            #pragma unroll
+            for (int hh = 1; hh < H; ++hh) { const float4 v = gs[q][hh]; o.x += v.x; o.y += v.y; o.z += v.z; o.w += v.w; }
+            if (HALF_OUT)
+            {
+                half2* out2 = (half2*) ((half*) mixed + (size_t) r * D);
+                out2[c * 2] = __floats2half2_rn(o.x, o.y);
+                out2[c * 2 + 1] = __floats2half2_rn(o.z, o.w);
+            }
+            else
+                ((float4*) ((float*) mixed + (size_t) r * D))[c] = o;
+        }
+        __syncthreads();
+    }
+}
+
+bool launch_i8(const float* s_p, const int8_t* fn_p, const float* fn_scale_p,
+               const int8_t* up_p, const float* up_scale_p, const half* w_p, float* dots_p, float* post_p,
+               void* mixed_p, bool hout, int R, int M, int D, int LR, float rms_eps, cudaStream_t stream)
+{
+    static const bool enabled = !(std::getenv("EXL3_GR3") && std::getenv("EXL3_GR3")[0] == '0');
+    const int max_r = std::min(GR3_MAX_R_CAP, 8192 / LR);
+    if (!enabled || R > max_r || LR % 64 || LR > 1024 || D % 256) return false;
+    const int nch = D / 256, nit = LR / 64;
+    if (!(nch == 8 || nch == 10 || nch == 16 || nch == 20) || !(nit == 4 || nit == 5 || nit == 8 || nit == 16)) return false;
+    const int grid_a = (M + 1) / 2 + 1;
+    switch (nch)
+    {
+        case 8:  dots_i8_kernel<8><<<grid_a, 256, 0, stream>>>(s_p, fn_p, fn_scale_p, dots_p, M, D, R); break;
+        case 10: dots_i8_kernel<10><<<grid_a, 256, 0, stream>>>(s_p, fn_p, fn_scale_p, dots_p, M, D, R); break;
+        case 16: dots_i8_kernel<16><<<grid_a, 256, 0, stream>>>(s_p, fn_p, fn_scale_p, dots_p, M, D, R); break;
+        case 20: dots_i8_kernel<20><<<grid_a, 256, 0, stream>>>(s_p, fn_p, fn_scale_p, dots_p, M, D, R); break;
+    }
+    const int grid_c = D / 4 / 2;
+    const size_t smem = (size_t) R * LR * sizeof(float);
+    #define GR3_FIN_I8(NIT) \
+        if (hout) finalize_i8_kernel<NIT, true><<<grid_c, 256, smem, stream>>>(s_p, dots_p, post_p, up_p, up_scale_p, w_p, mixed_p, M, D, R, rms_eps); \
+        else      finalize_i8_kernel<NIT, false><<<grid_c, 256, smem, stream>>>(s_p, dots_p, post_p, up_p, up_scale_p, w_p, mixed_p, M, D, R, rms_eps);
+    switch (nit)
+    {
+        case 4:  GR3_FIN_I8(4) break;
+        case 5:  GR3_FIN_I8(5) break;
+        case 8:  GR3_FIN_I8(8) break;
+        case 16: GR3_FIN_I8(16) break;
+    }
+    #undef GR3_FIN_I8
     cuda_check(cudaPeekAtLastError());
     return true;
 }
@@ -1248,13 +1447,14 @@ void gr_mix
     #endif
 
     const int nch = D / 256, nit = (LR + 63) / 64;
-    const bool fast = R <= GR_MAX_R && D % 256 == 0 && (nch == 10 || nch == 16 || nch == 20) && (nit == 5 || nit == 8 || nit == 16) && LR % 2 == 0;
+    const bool fast = R <= GR_MAX_R && D % 256 == 0 && (nch == 8 || nch == 10 || nch == 16 || nch == 20) && (nit == 4 || nit == 5 || nit == 8 || nit == 16) && LR % 2 == 0;
     if (fast)
     {
         const float* s_p = (const float*) streams.data_ptr(); const half* fn_p = (const half*) fn.data_ptr(); float* dots_p = (float*) dots.data_ptr();
         const int grid_a2 = (M + GR_J - 1) / GR_J + 1;
         switch (nch)
         {
+            case 8:  gr_dots_kernel2<4, 8><<<grid_a2, GR_THREADS_A2, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
             case 10: gr_dots_kernel2<4, 10><<<grid_a2, GR_THREADS_A2, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
             case 16: gr_dots_kernel2<4, 16><<<grid_a2, GR_THREADS_A2, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
             case 20: gr_dots_kernel2<4, 20><<<grid_a2, GR_THREADS_A2, 0, stream>>>(s_p, fn_p, dots_p, M, D, R); break;
@@ -1269,6 +1469,7 @@ void gr_mix
         const bool hout = mixed.dtype() == at::kHalf;
         switch (nit)
         {
+            case 4:  if (hout) { gr_finalize_kernel2<4, true, 4><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } else { gr_finalize_kernel2<4, false, 4><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } break;
             case 5:  if (hout) { gr_finalize_kernel2<4, true, 5><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } else { gr_finalize_kernel2<4, false, 5><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } break;
             case 8:  if (hout) { gr_finalize_kernel2<4, true, 8><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } else { gr_finalize_kernel2<4, false, 8><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } break;
             case 16: if (hout) { gr_finalize_kernel2<4, true, 16><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } else { gr_finalize_kernel2<4, false, 16><<<grid_c2, GR_THREADS_C, smem2, stream>>>(ARGS2); } break;
@@ -1303,5 +1504,396 @@ void gr_mix
         gr_finalize_kernel<4, true><<<grid_c, NUM_THREADS, smem, stream>>>(ARGS);
     else { gr_finalize_kernel<4, false><<<grid_c, NUM_THREADS, smem, stream>>>(ARGS); }
     #undef ARGS
+    cuda_check(cudaPeekAtLastError());
+}
+
+// Generic INT8 GatedResidual fallback kernels (any D % 8 == 0, any R) + prefill dequant helpers
+
+template <int H>
+__global__ __launch_bounds__(GR_THREADS_A)
+void gr_dots_i8_kernel
+(
+    const float* __restrict__ streams,
+    const int8_t* __restrict__ fn_i8,
+    const float* __restrict__ fn_scale,
+    float* __restrict__ dots,
+    const int M,
+    const int D
+)
+{
+    const int r = blockIdx.y;
+    const int j = blockIdx.x;
+    const int D4 = D / 4;
+    const float4* s4 = (const float4*) (streams + (size_t) r * H * D);
+
+    __shared__ float red[H][GR_THREADS_A / 32];
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+
+    #pragma unroll
+    for (int h = 0; h < H; ++h)
+    {
+        float a = 0.0f;
+        if (j < M)
+        {
+            const int2* f8 = (const int2*) (fn_i8 + ((size_t) j * H + h) * D);
+            for (int c = threadIdx.x; c < D4 / 2; c += GR_THREADS_A)
+            {
+                const float4 s0 = s4[(size_t) h * D4 + 2 * c];
+                const float4 s1 = s4[(size_t) h * D4 + 2 * c + 1];
+                const int2 pk = f8[c];
+                const uint32_t u0 = (uint32_t) pk.x;
+                const uint32_t u1 = (uint32_t) pk.y;
+                a = fmaf(s0.x, (float)(int8_t)(u0),       a);
+                a = fmaf(s0.y, (float)(int8_t)(u0 >> 8),  a);
+                a = fmaf(s0.z, (float)(int8_t)(u0 >> 16), a);
+                a = fmaf(s0.w, (float)(int8_t)(u0 >> 24), a);
+                a = fmaf(s1.x, (float)(int8_t)(u1),       a);
+                a = fmaf(s1.y, (float)(int8_t)(u1 >> 8),  a);
+                a = fmaf(s1.z, (float)(int8_t)(u1 >> 16), a);
+                a = fmaf(s1.w, (float)(int8_t)(u1 >> 24), a);
+            }
+        }
+        else
+        {
+            for (int c = threadIdx.x; c < D4; c += GR_THREADS_A)
+            {
+                const float4 s = s4[(size_t) h * D4 + c];
+                a = fmaf(s.x, s.x, fmaf(s.y, s.y, fmaf(s.z, s.z, fmaf(s.w, s.w, a))));
+            }
+        }
+        for (int offset = 16; offset > 0; offset >>= 1)
+            a += __shfl_down_sync(EXL3_FULL_MASK, a, offset);
+        if (lane == 0) red[h][warp] = a;
+    }
+    __syncthreads();
+    if (threadIdx.x < H)
+    {
+        float v = 0.0f;
+        #pragma unroll
+        for (int w = 0; w < GR_THREADS_A / 32; ++w)
+            v += red[threadIdx.x][w];
+        if (j < M) v *= fn_scale[(size_t) j * H + threadIdx.x];
+        dots[((size_t) r * (M + 1) + j) * H + threadIdx.x] = v;
+    }
+}
+
+template <int H, bool HALF_OUT>
+__global__ __launch_bounds__(NUM_THREADS)
+void gr_finalize_i8_kernel
+(
+    const float* __restrict__ streams,
+    const float* __restrict__ dots,
+    const int8_t* __restrict__ upt_i8,
+    const float* __restrict__ up_scale,
+    const half* __restrict__ w,
+    float* __restrict__ post,
+    void* __restrict__ mixed,
+    const int D,
+    const int LR,
+    const int chunk_cols,
+    const float rms_eps
+)
+{
+    const int r = blockIdx.y;
+    const int M = LR + (post ? H : 0);
+    const float* dr = dots + (size_t) r * (M + 1) * H;
+
+    __shared__ float rmr_s[H];
+    extern __shared__ float t_s[];
+    if (threadIdx.x < H)
+        rmr_s[threadIdx.x] = rsqrtf(dr[(size_t) M * H + threadIdx.x] / (float) D + rms_eps);
+    __syncthreads();
+    const float inv_h = 1.0f / (float) H;
+    for (int i = threadIdx.x; i < LR; i += NUM_THREADS)
+    {
+        float v = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < H; ++h)
+            v = fmaf(rmr_s[h], dr[(size_t) i * H + h], v);
+        v *= inv_h;
+        t_s[i] = v * sigmoidf_(v);
+    }
+    if (post && blockIdx.x == 0 && threadIdx.x < H)
+    {
+        float v = 0.0f;
+        #pragma unroll
+        for (int h = 0; h < H; ++h)
+            v = fmaf(rmr_s[h], dr[(size_t) (LR + threadIdx.x) * H + h], v);
+        post[(size_t) r * H + threadIdx.x] = 2.0f * sigmoidf_(v * inv_h);
+    }
+    __syncthreads();
+
+    const int c0 = blockIdx.x * chunk_cols;
+    const int c1 = min(c0 + chunk_cols, D);
+    const int D4 = D / 4;
+    const int lane = threadIdx.x % 32;
+    const int warp = threadIdx.x / 32;
+    const float4* s4 = (const float4*) (streams + (size_t) r * H * D);
+    for (int c = c0 / 4 + warp; c < c1 / 4; c += NUM_THREADS / 32)
+    {
+        float4 g[H];
+        #pragma unroll
+        for (int h = 0; h < H; ++h) g[h] = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        for (int i = lane; i < LR; i += 32)
+        {
+            const float ti = t_s[i];
+            #pragma unroll
+            for (int h = 0; h < H; ++h)
+            {
+                const uint32_t uw = (uint32_t) *(const int32_t*) (upt_i8 + ((((size_t) h * D4 + c) * LR + i) * 4));
+                g[h].x = fmaf(ti, (float)(int8_t)(uw),       g[h].x);
+                g[h].y = fmaf(ti, (float)(int8_t)(uw >> 8),  g[h].y);
+                g[h].z = fmaf(ti, (float)(int8_t)(uw >> 16), g[h].z);
+                g[h].w = fmaf(ti, (float)(int8_t)(uw >> 24), g[h].w);
+            }
+        }
+        #pragma unroll
+        for (int h = 0; h < H; ++h)
+            for (int offset = 16; offset > 0; offset >>= 1)
+            {
+                g[h].x += __shfl_xor_sync(EXL3_FULL_MASK, g[h].x, offset);
+                g[h].y += __shfl_xor_sync(EXL3_FULL_MASK, g[h].y, offset);
+                g[h].z += __shfl_xor_sync(EXL3_FULL_MASK, g[h].z, offset);
+                g[h].w += __shfl_xor_sync(EXL3_FULL_MASK, g[h].w, offset);
+            }
+        if (lane != 0) continue;
+        float4 o = make_float4(0.0f, 0.0f, 0.0f, 0.0f);
+        #pragma unroll
+        for (int h = 0; h < H; ++h)
+        {
+            const float4 usc = ((const float4*) (up_scale + (size_t) h * D))[c];
+            g[h].x *= usc.x; g[h].y *= usc.y; g[h].z *= usc.z; g[h].w *= usc.w;
+            const float4 s = s4[(size_t) h * D4 + c];
+            const half4 wq = *(const half4*) (w + (size_t) h * D + 4 * c);
+            const float coef = rmr_s[h] * inv_h;
+            o.x = fmaf(sigmoidf_(g[h].x) * coef * LOW_TO_FLOAT(wq.x),  s.x, o.x);
+            o.y = fmaf(sigmoidf_(g[h].y) * coef * HIGH_TO_FLOAT(wq.x), s.y, o.y);
+            o.z = fmaf(sigmoidf_(g[h].z) * coef * LOW_TO_FLOAT(wq.y),  s.z, o.z);
+            o.w = fmaf(sigmoidf_(g[h].w) * coef * HIGH_TO_FLOAT(wq.y), s.w, o.w);
+        }
+        if (HALF_OUT)
+        {
+            half2* out2 = (half2*) ((half*) mixed + (size_t) r * D);
+            out2[c * 2] = __floats2half2_rn(o.x, o.y);
+            out2[c * 2 + 1] = __floats2half2_rn(o.z, o.w);
+        }
+        else
+            ((float4*) ((float*) mixed + (size_t) r * D))[c] = o;
+    }
+}
+
+void gr_mix_i8
+(
+    const at::Tensor& streams,
+    const at::Tensor& fn_i8,
+    const at::Tensor& fn_scale,
+    const at::Tensor& upt_i8,
+    const at::Tensor& up_scale,
+    const at::Tensor& w,
+    double rms_eps,
+    at::Tensor dots,
+    c10::optional<at::Tensor> post,
+    at::Tensor mixed
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(streams.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(streams, kFloat);
+    TORCH_CHECK_DTYPE(fn_i8, kChar);
+    TORCH_CHECK_DTYPE(fn_scale, kFloat);
+    TORCH_CHECK_DTYPE(upt_i8, kChar);
+    TORCH_CHECK_DTYPE(up_scale, kFloat);
+    TORCH_CHECK_DTYPE(w, kHalf);
+    TORCH_CHECK_DTYPE(dots, kFloat);
+    TORCH_CHECK(streams.is_contiguous() && fn_i8.is_contiguous() && fn_scale.is_contiguous() &&
+                upt_i8.is_contiguous() && up_scale.is_contiguous() && w.is_contiguous() && dots.is_contiguous(),
+                "gr_mix_i8: contiguous inputs required");
+
+    int R = streams.size(0);
+    int H = streams.size(1);
+    int D = streams.size(2);
+    int M = fn_i8.size(0);
+    TORCH_CHECK(upt_i8.dim() == 4 && upt_i8.size(0) == H && upt_i8.size(1) == D / 4 && upt_i8.size(3) == 4,
+                "gr_mix_i8: upt_i8 must be (H, D / 4, LR, 4)");
+    int LR = upt_i8.size(2);
+    TORCH_CHECK(H == 4, "gr_mix_i8: H = 4 only");
+    TORCH_CHECK(D % 8 == 0, "gr_mix_i8: D must be a multiple of 8");
+    TORCH_CHECK(M == LR + (post ? H : 0), "gr_mix_i8: fn rows must be LR (+ H with post)");
+    TORCH_CHECK(fn_i8.size(1) == H * D && w.numel() == H * D, "gr_mix_i8: fn/w dims");
+    TORCH_CHECK(fn_scale.numel() == (int64_t) M * H && up_scale.numel() == (int64_t) H * D, "gr_mix_i8: scale dims");
+    TORCH_CHECK(dots.size(0) == R && dots.size(1) == M + 1 && dots.size(2) == H, "gr_mix_i8: dots shape");
+
+    #ifdef __HIP_PLATFORM_AMD__
+    if (gr3::launch_i8((const float*) streams.data_ptr(), (const int8_t*) fn_i8.data_ptr(),
+                        (const float*) fn_scale.data_ptr(), (const int8_t*) upt_i8.data_ptr(),
+                        (const float*) up_scale.data_ptr(), (const half*) w.data_ptr(),
+                        (float*) dots.data_ptr(), post ? (float*) post.value().data_ptr() : nullptr,
+                        mixed.data_ptr(), mixed.dtype() == at::kHalf, R, M, D, LR, (float) rms_eps, stream))
+        return;
+    #endif
+
+    dim3 grid_a(M + 1, R);
+    gr_dots_i8_kernel<4><<<grid_a, GR_THREADS_A, 0, stream>>>
+    (
+        (const float*) streams.data_ptr(),
+        (const int8_t*) fn_i8.data_ptr(),
+        (const float*) fn_scale.data_ptr(),
+        (float*) dots.data_ptr(),
+        M, D
+    );
+    cuda_check(cudaPeekAtLastError());
+
+    const int gran = 4 * (NUM_THREADS / 32);
+    int chunks_c = std::max(1, std::min((D + gran - 1) / gran, 512 / R));
+    int chunk_cols = ((D / chunks_c + gran - 1) / gran) * gran;
+    int n_chunks = (D + chunk_cols - 1) / chunk_cols;
+    dim3 grid_c(n_chunks, R);
+    int smem = LR * sizeof(float);
+    float* post_p = post ? (float*) post.value().data_ptr() : nullptr;
+    if (mixed.dtype() == at::kHalf)
+    {
+        gr_finalize_i8_kernel<4, true><<<grid_c, NUM_THREADS, smem, stream>>>
+        (
+            (const float*) streams.data_ptr(), (const float*) dots.data_ptr(),
+            (const int8_t*) upt_i8.data_ptr(), (const float*) up_scale.data_ptr(),
+            (const half*) w.data_ptr(), post_p, mixed.data_ptr(), D, LR, chunk_cols, (float) rms_eps
+        );
+    }
+    else
+    {
+        gr_finalize_i8_kernel<4, false><<<grid_c, NUM_THREADS, smem, stream>>>
+        (
+            (const float*) streams.data_ptr(), (const float*) dots.data_ptr(),
+            (const int8_t*) upt_i8.data_ptr(), (const float*) up_scale.data_ptr(),
+            (const half*) w.data_ptr(), post_p, mixed.data_ptr(), D, LR, chunk_cols, (float) rms_eps
+        );
+    }
+    cuda_check(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void gr_dequant_fn_kernel
+(
+    const int8_t* __restrict__ fn_i8,
+    const float* __restrict__ fn_scale,
+    half* __restrict__ fn_out,
+    const int D4
+)
+{
+    const int jh = blockIdx.y;
+    const int c = blockIdx.x * 256 + threadIdx.x;
+    if (c >= D4) return;
+    const float sc = fn_scale[jh];
+    const size_t base = (size_t) jh * D4 + c;
+    const uint32_t uw = (uint32_t) ((const int32_t*) fn_i8)[base];
+    uint2 out_u2;
+    half2* hp = (half2*) &out_u2;
+    hp[0] = __floats2half2_rn((float)(int8_t)(uw) * sc,       (float)(int8_t)(uw >> 8) * sc);
+    hp[1] = __floats2half2_rn((float)(int8_t)(uw >> 16) * sc, (float)(int8_t)(uw >> 24) * sc);
+    ((uint2*) fn_out)[base] = out_u2;
+}
+
+void gr_dequant_fn
+(
+    const at::Tensor& fn_i8,
+    const at::Tensor& fn_scale,
+    at::Tensor fn_out
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(fn_i8.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(fn_i8, kChar);
+    TORCH_CHECK_DTYPE(fn_scale, kFloat);
+    TORCH_CHECK_DTYPE(fn_out, kHalf);
+    TORCH_CHECK(fn_i8.is_contiguous() && fn_scale.is_contiguous() && fn_out.is_contiguous(),
+                "gr_dequant_fn: contiguous tensors required");
+    int MH = fn_scale.numel();
+    int64_t total = fn_i8.numel();
+    TORCH_CHECK(fn_out.numel() == total && total % ((int64_t) MH * 4) == 0, "gr_dequant_fn: shape mismatch");
+    int D4 = (int) (total / MH / 4);
+    dim3 grid((D4 + 255) / 256, MH);
+    gr_dequant_fn_kernel<<<grid, 256, 0, stream>>>
+    (
+        (const int8_t*) fn_i8.data_ptr(),
+        (const float*) fn_scale.data_ptr(),
+        (half*) fn_out.data_ptr(),
+        D4
+    );
+    cuda_check(cudaPeekAtLastError());
+}
+
+__global__ __launch_bounds__(256)
+void gr_dequant_up_kernel
+(
+    const int8_t* __restrict__ upt_i8,   // (H, D/4, LR, 4)
+    const float* __restrict__ up_scale,  // (H, D)
+    half* __restrict__ up_out,           // (H * D, LR)
+    const int D4,
+    const int LR
+)
+{
+    const int c = blockIdx.x;
+    const int h = blockIdx.y;
+    const int D = D4 * 4;
+    const float4 sc = ((const float4*) (up_scale + (size_t) h * D))[c];
+    __shared__ half tile[4][256];
+    const int q_warp = threadIdx.x >> 6;
+    const int t = threadIdx.x & 63;
+    const size_t hd_base = (size_t) h * D + 4 * c;
+    const int8_t* src_base = upt_i8 + (((size_t) h * D4 + c) * LR) * 4;
+
+    for (int r0 = 0; r0 < LR; r0 += 256)
+    {
+        const int r = r0 + threadIdx.x;
+        if (r < LR)
+        {
+            const uint32_t uw = (uint32_t) *(const int32_t*) (src_base + (size_t) r * 4);
+            tile[0][threadIdx.x] = __float2half((float)(int8_t)(uw)       * sc.x);
+            tile[1][threadIdx.x] = __float2half((float)(int8_t)(uw >> 8)  * sc.y);
+            tile[2][threadIdx.x] = __float2half((float)(int8_t)(uw >> 16) * sc.z);
+            tile[3][threadIdx.x] = __float2half((float)(int8_t)(uw >> 24) * sc.w);
+        }
+        __syncthreads();
+        const int n_valid = min(256, LR - r0);
+        half* dst = up_out + (hd_base + q_warp) * LR + r0;
+        for (int k = t; k < n_valid; k += 64)
+            dst[k] = tile[q_warp][k];
+        if (r0 + 256 < LR) __syncthreads();
+    }
+}
+
+void gr_dequant_up
+(
+    const at::Tensor& upt_i8,
+    const at::Tensor& up_scale,
+    at::Tensor up_out
+)
+{
+    const at::cuda::OptionalCUDAGuard device_guard(upt_i8.device());
+    cudaStream_t stream = at::cuda::getCurrentCUDAStream().stream();
+
+    TORCH_CHECK_DTYPE(upt_i8, kChar);
+    TORCH_CHECK_DTYPE(up_scale, kFloat);
+    TORCH_CHECK_DTYPE(up_out, kHalf);
+    TORCH_CHECK(upt_i8.is_contiguous() && up_scale.is_contiguous() && up_out.is_contiguous(),
+                "gr_dequant_up: contiguous tensors required");
+    TORCH_CHECK(upt_i8.dim() == 4 && upt_i8.size(3) == 4, "gr_dequant_up: upt_i8 shape");
+    int H = upt_i8.size(0);
+    int D4 = upt_i8.size(1);
+    int LR = upt_i8.size(2);
+    TORCH_CHECK(up_scale.numel() == (int64_t) H * D4 * 4, "gr_dequant_up: up_scale shape");
+    TORCH_CHECK(up_out.size(0) == (int64_t) H * D4 * 4 && up_out.size(1) == LR, "gr_dequant_up: up_out shape");
+
+    dim3 grid(D4, H);
+    gr_dequant_up_kernel<<<grid, 256, 0, stream>>>
+    (
+        (const int8_t*) upt_i8.data_ptr(),
+        (const float*) up_scale.data_ptr(),
+        (half*) up_out.data_ptr(),
+        D4, LR
+    );
     cuda_check(cudaPeekAtLastError());
 }

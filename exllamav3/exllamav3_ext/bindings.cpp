@@ -139,6 +139,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
     m.def("hc_mix_num_chunks", &hc_mix_num_chunks, "hc_mix_num_chunks");
     m.def("hc_apply", &hc_apply, "hc_apply");
     m.def("gr_mix", &gr_mix, "gr_mix");
+    m.def("gr_mix_i8", &gr_mix_i8, "gr_mix_i8");
+    m.def("gr_dequant_fn", &gr_dequant_fn, "gr_dequant_fn");
+    m.def("gr_dequant_up", &gr_dequant_up, "gr_dequant_up");
     m.def("gr_mix_tiled", &gr_mix_tiled, "gr_mix_tiled");
     m.def("gr_mix_tiled_slices", &gr_mix_tiled_slices, "gr_mix_tiled_slices");
     m.def("routing_std", &routing_std, "routing_std");

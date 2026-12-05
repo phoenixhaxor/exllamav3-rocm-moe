@@ -14,6 +14,8 @@ import math
 # TP, see hc_mix_tiled.cu); 0 falls back to the cuBLAS GEMM path
 _gr_mix_tiled_enable = os.environ.get("EXL3_GR_MIX_TILED", "1") != "0"
 _gr_gate_fused_enable = os.environ.get("EXL3_GR_GATE_FUSED", "1") != "0"
+_gr_int8_enable = os.environ.get("EXL3_GR_INT8", "0") != "0"
+_gr_fused_max_r_env = int(os.environ["EXL3_GR_FUSED_MAX_R"]) if os.environ.get("EXL3_GR_FUSED_MAX_R") else None
 
 _gr_gate_kernel = None
 
@@ -317,6 +319,12 @@ class GatedResidual(Module):
         self.proj_sb = None         # (Mpad) fp32 row scales
         self.up_i8 = None           # (2, hc_mult * hidden, rank) int8
         self.up_sb = None           # (hc_mult * hidden) fp32
+        self.use_int8 = False       # symmetric per-row/channel int8 fused decode path (EXL3_GR_INT8=1)
+        self.fn_i8 = None           # (M, H * D) int8
+        self.fn_scale = None        # (M, H) float32
+        self.upx_i8 = None          # (H, D / 4, rank, 4) int8
+        self.up_scale = None        # (H, D) float32
+        self.fused_max_r = self.FUSED_MAX_R
 
     @override
     def load(self, device: torch.device, keep_source_weights: bool = False, **kwargs):
@@ -362,27 +370,61 @@ class GatedResidual(Module):
         # on their devices, so the int8 tables are only prepared for CUDA-resident copies)
         self.tiled = _gr_mix_tiled_enable and H == 4 and Dh % 128 == 0 and self.rank % 64 == 0 \
             and Mpad <= 512 and not torch.version.hip and dev.type == "cuda"
+        if _gr_fused_max_r_env is not None:
+            self.fused_max_r = _gr_fused_max_r_env
+        elif (
+            torch.version.hip and not self.tiled and H == 4 and Dh % 256 == 0 and self.rank % 64 == 0
+            and (Dh // 256) in (8, 10, 16, 20) and (self.rank // 64) in (4, 5, 8, 16)
+        ):
+            self.fused_max_r = min(32, 8192 // self.rank)
+        else:
+            self.fused_max_r = self.FUSED_MAX_R
+
+        use_int8 = (
+            _gr_int8_enable and not keep_source_weights and not self.tiled
+            and dev.type == "cuda" and H == 4 and Dh % 8 == 0
+        )
         tmp = g_tensor_cache.get_bucketed(dev, M * H * Dh, torch.float, "gr_prep_tmp") \
             .view(M, H * Dh)
         tmp.copy_(self.proj_h[: M])
         tmp *= self.w_h.float()
-        self.fn_h = tmp.half().contiguous()
-        self.up_h = up.half().contiguous()          # (H * D, rank), checkpoint orientation
-        if self.tiled:
-            self.proj_i8 = torch.empty((2, Mpad, H * Dh), dtype = torch.int8, device = dev)
-            self.proj_sb = torch.empty((Mpad,), dtype = torch.float, device = dev)
-            ext.det_quant_weight(self.proj_h, self.proj_i8, self.proj_sb)
-            self.up_i8 = torch.empty((2, H * Dh, self.rank), dtype = torch.int8, device = dev)
-            self.up_sb = torch.empty((H * Dh,), dtype = torch.float, device = dev)
-            ext.det_quant_weight(self.up_h, self.up_i8, self.up_sb)
-        # up repacked (H, D/4, rank, 4) so the fused kernel's rank loop reads lane-contiguous
-        self.upx_h = self.up_h.view(H, Dh // 4, 4, self.rank) \
-            .permute(0, 1, 3, 2).contiguous()
-        if (self.tiled or torch.version.hip) and not keep_source_weights:
-            # Every inference consumer now reads the int8 tables (tiled path) or the folded and
-            # repacked copies (fused decode path; on ROCm also the prefill GEMM path, see _mix):
-            # release the fp16 sources
+
+        if use_int8:
+            t_mh = tmp.view(M, H, Dh)
+            self.fn_scale = (t_mh.abs().amax(dim = -1) / 127.0).clamp(min = 1e-12).contiguous()
+            self.fn_i8 = (t_mh / self.fn_scale.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8) \
+                .view(M, H * Dh).contiguous()
+            up_f = g_tensor_cache.get_bucketed(dev, H * Dh * self.rank, torch.float, "gr_prep_up_tmp") \
+                .view(H * Dh, self.rank)
+            up_f.copy_(up)
+            up_sc = (up_f.abs().amax(dim = -1) / 127.0).clamp(min = 1e-12)
+            self.up_scale = up_sc.view(H, Dh).contiguous()
+            up_i8 = (up_f / up_sc.unsqueeze(-1)).round().clamp(-127, 127).to(torch.int8)
+            self.upx_i8 = up_i8.view(H, Dh // 4, 4, self.rank).permute(0, 1, 3, 2).contiguous()
+            self.fn_h = None
+            self.upx_h = None
             self.proj_h = self.down_h = self.inject_h = self.up_h = None
+            self.use_int8 = True
+        else:
+            self.fn_i8 = self.fn_scale = self.upx_i8 = self.up_scale = None
+            self.use_int8 = False
+            self.fn_h = tmp.half().contiguous()
+            self.up_h = up.half().contiguous()          # (H * D, rank), checkpoint orientation
+            if self.tiled:
+                self.proj_i8 = torch.empty((2, Mpad, H * Dh), dtype = torch.int8, device = dev)
+                self.proj_sb = torch.empty((Mpad,), dtype = torch.float, device = dev)
+                ext.det_quant_weight(self.proj_h, self.proj_i8, self.proj_sb)
+                self.up_i8 = torch.empty((2, H * Dh, self.rank), dtype = torch.int8, device = dev)
+                self.up_sb = torch.empty((H * Dh,), dtype = torch.float, device = dev)
+                ext.det_quant_weight(self.up_h, self.up_i8, self.up_sb)
+            # up repacked (H, D/4, rank, 4) so the fused kernel's rank loop reads lane-contiguous
+            self.upx_h = self.up_h.view(H, Dh // 4, 4, self.rank) \
+                .permute(0, 1, 3, 2).contiguous()
+            if (self.tiled or torch.version.hip) and not keep_source_weights:
+                # Every inference consumer now reads the int8 tables (tiled path) or the folded and
+                # repacked copies (fused decode path; on ROCm also the prefill GEMM path, see _mix):
+                # release the fp16 sources
+                self.proj_h = self.down_h = self.inject_h = self.up_h = None
 
     @override
     def unload(self):
@@ -390,6 +432,8 @@ class GatedResidual(Module):
         self.norm_w_raw = self.norm_w = self.w_h = None
         self.down_h = self.up_h = self.upx_h = self.inject_h = self.proj_h = self.fn_h = None
         self.proj_i8 = self.proj_sb = self.up_i8 = self.up_sb = None
+        self.fn_i8 = self.fn_scale = self.upx_i8 = self.up_scale = None
+        self.use_int8 = False
 
     @override
     def get_tensors(self):
@@ -444,7 +488,7 @@ class GatedResidual(Module):
             s3 = s3.contiguous()
         dev = s3.device
 
-        if R <= self.FUSED_MAX_R:
+        if R <= self.fused_max_r:
             # Decode/MTP-class row counts (the fused path's whole domain) take bucketed
             # workspaces from the per-device static cache, shared by every GatedResidual site
             # on the device: a site's outputs are consumed (block input, apply_) before the
@@ -455,11 +499,14 @@ class GatedResidual(Module):
                 if cached:
                     return g_tensor_cache.get_bucketed(dev, numel, dtype, tag)
                 return torch.empty((numel,), dtype = dtype, device = dev)
-            M = self.fn_h.shape[0] + 1
+            M = self.proj_m + 1
             dots = ws(R * M * H, torch.float, "gr_mix_dots").view(R, M, H)
             post = ws(R * H, torch.float, "gr_mix_post").view(R, H) if self.use_combine else None
             mixed = ws(R * Dh, torch.half, "gr_mix_mixed").view(R, Dh)
-            ext.gr_mix(s3, self.fn_h, self.upx_h, self.w_h, self.rms_eps, dots, post, mixed)
+            if self.use_int8:
+                ext.gr_mix_i8(s3, self.fn_i8, self.fn_scale, self.upx_i8, self.up_scale, self.w_h, self.rms_eps, dots, post, mixed)
+            else:
+                ext.gr_mix(s3, self.fn_h, self.upx_h, self.w_h, self.rms_eps, dots, post, mixed)
         elif self.tiled:
             # Prefill-shaped workspaces are per-call (pow2-rounded so the caching allocator
             # reuses segments across chunk sizes), never statics
@@ -485,14 +532,24 @@ class GatedResidual(Module):
                 if self.use_combine else None
             normed = torch.empty((R * H, Dh), dtype = torch.half, device = dev)
             ext.rms_norm(s3.view(R * H, Dh), None, normed, self.rms_eps, 0.0, 1.0, False, False, H)
-            dm = torch.matmul(normed.view(R, H * Dh), self.fn_h.t())                 # (R, rank [+ H])
+            if self.use_int8:
+                fn_tmp = g_tensor_cache.get(dev, (self.proj_m, H * Dh), torch.half, "gr_fn_deq_tmp")
+                ext.gr_dequant_fn(self.fn_i8, self.fn_scale, fn_tmp)
+                dm = torch.matmul(normed.view(R, H * Dh), fn_tmp.t())
+            else:
+                dm = torch.matmul(normed.view(R, H * Dh), self.fn_h.t())             # (R, rank [+ H])
             t = F.silu(dm[:, : self.rank] / H)
             if self.use_combine:
                 post.copy_(2.0 * torch.sigmoid(dm[:, self.rank :].float() / H))
-            up_tmp = g_tensor_cache.get(dev, (H, Dh // 4, 4, self.rank), torch.half, "gr_up_tmp")
-            up_tmp.copy_(self.upx_h.permute(0, 1, 3, 2))
-            up = up_tmp.view(H * Dh, self.rank)
-            g = torch.matmul(t, up.t())                                             # (R, H * Dh)
+            if self.use_int8:
+                up_tmp = g_tensor_cache.get(dev, (H * Dh, self.rank), torch.half, "gr_up_deq_tmp")
+                ext.gr_dequant_up(self.upx_i8, self.up_scale, up_tmp)
+                g = torch.matmul(t, up_tmp.t())
+            else:
+                up_tmp = g_tensor_cache.get(dev, (H, Dh // 4, 4, self.rank), torch.half, "gr_up_tmp")
+                up_tmp.copy_(self.upx_h.permute(0, 1, 3, 2))
+                up = up_tmp.view(H * Dh, self.rank)
+                g = torch.matmul(t, up.t())                                         # (R, H * Dh)
             if _gr_gate_fused_enable and g.is_cuda:
                 mixed = _gr_gate_mean(g, normed, self.norm_w.view(H, Dh), H, Dh)
             else:

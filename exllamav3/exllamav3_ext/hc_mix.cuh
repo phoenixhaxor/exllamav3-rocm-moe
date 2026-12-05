@@ -55,6 +55,34 @@ void gr_mix
     at::Tensor mixed
 );
 
+void gr_mix_i8
+(
+    const at::Tensor& streams,
+    const at::Tensor& fn_i8,
+    const at::Tensor& fn_scale,
+    const at::Tensor& upt_i8,
+    const at::Tensor& up_scale,
+    const at::Tensor& w,
+    double rms_eps,
+    at::Tensor dots,
+    c10::optional<at::Tensor> post,
+    at::Tensor mixed
+);
+
+void gr_dequant_fn
+(
+    const at::Tensor& fn_i8,
+    const at::Tensor& fn_scale,
+    at::Tensor fn_out
+);
+
+void gr_dequant_up
+(
+    const at::Tensor& upt_i8,
+    const at::Tensor& up_scale,
+    at::Tensor up_out
+);
+
 // Tiled deterministic GatedResidual mix for prefill row counts (hc_mix_tiled.cu)
 
 int gr_mix_tiled_slices(int R, int D, int Mpad);
