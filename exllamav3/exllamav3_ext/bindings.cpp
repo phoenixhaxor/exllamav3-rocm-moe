@@ -137,7 +137,9 @@ PYBIND11_MODULE(TORCH_EXTENSION_NAME, m)
           py::arg("rotate") = false);
     m.def("hc_head", &hc_head, "hc_head");
     m.def("hc_mix_num_chunks", &hc_mix_num_chunks, "hc_mix_num_chunks");
-    m.def("hc_apply", &hc_apply, "hc_apply");
+    m.def("hc_apply", &hc_apply, "hc_apply",
+          py::arg("x"), py::arg("y"), py::arg("post"), py::arg("comb"),
+          py::arg("abl_a") = py::none(), py::arg("abl_b") = py::none(), py::arg("abl_s") = py::none());
     m.def("gr_mix", &gr_mix, "gr_mix");
     m.def("gr_mix_i8", &gr_mix_i8, "gr_mix_i8");
     m.def("gr_dequant_fn", &gr_dequant_fn, "gr_dequant_fn");

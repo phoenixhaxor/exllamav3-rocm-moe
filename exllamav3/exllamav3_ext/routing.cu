@@ -267,6 +267,71 @@ void routing_gemv_kernel
         scores[row] = __float2half_rn(sum);
 }
 
+template <int R_MAX>
+__global__ __launch_bounds__(RGEMV_WARPS * 32)
+void routing_gemv_multi_kernel
+(
+    const half* __restrict__ x,         // (R, k)
+    const half* __restrict__ gate_t,    // (E, k)
+    half* __restrict__ scores,          // (R, E)
+    const int k,
+    const int E,
+    const int R
+)
+{
+    const int warp = threadIdx.x / 32;
+    const int lane = threadIdx.x % 32;
+    const int row = blockIdx.x * RGEMV_WARPS + warp;
+    if (row >= E) return;
+
+    float sum[R_MAX];
+    #pragma unroll
+    for (int r = 0; r < R_MAX; ++r) sum[r] = 0.0f;
+
+    const int k8 = k / 8;
+    const int4* x8 = (const int4*) x;
+    const int4* w8 = (const int4*) (gate_t + (size_t) row * k);
+    for (int j = lane; j < k8; j += 32)
+    {
+        const int4 wv = w8[j];
+        const half2* wh = (const half2*) &wv;
+        const float2 w0 = __half22float2(wh[0]);
+        const float2 w1 = __half22float2(wh[1]);
+        const float2 w2 = __half22float2(wh[2]);
+        const float2 w3 = __half22float2(wh[3]);
+        #pragma unroll
+        for (int r = 0; r < R_MAX; ++r)
+        {
+            if (r >= R) break;
+            const int4 xv = x8[(size_t) r * k8 + j];
+            const half2* xh = (const half2*) &xv;
+            const float2 x0 = __half22float2(xh[0]);
+            const float2 x1 = __half22float2(xh[1]);
+            const float2 x2 = __half22float2(xh[2]);
+            const float2 x3 = __half22float2(xh[3]);
+            sum[r] = fmaf(x0.x, w0.x, sum[r]);
+            sum[r] = fmaf(x0.y, w0.y, sum[r]);
+            sum[r] = fmaf(x1.x, w1.x, sum[r]);
+            sum[r] = fmaf(x1.y, w1.y, sum[r]);
+            sum[r] = fmaf(x2.x, w2.x, sum[r]);
+            sum[r] = fmaf(x2.y, w2.y, sum[r]);
+            sum[r] = fmaf(x3.x, w3.x, sum[r]);
+            sum[r] = fmaf(x3.y, w3.y, sum[r]);
+        }
+    }
+
+    #pragma unroll
+    for (int r = 0; r < R_MAX; ++r)
+    {
+        if (r >= R) break;
+        float s = sum[r];
+        for (int offset = 16; offset > 0; offset >>= 1)
+            s += __shfl_down_sync(EXL3_FULL_MASK, s, offset);
+        if (lane == 0)
+            scores[(size_t) r * E + row] = __float2half_rn(s);
+    }
+}
+
 void routing_gemv
 (
     const at::Tensor& hidden,
@@ -281,11 +346,14 @@ void routing_gemv
     // Single rows take the fixed-order FMA GEMV (exact on every architecture, and the fastest);
     // with the int8 gate available every other row count takes the deterministic int8
     // tensor-core projection (routing_gemm.cu), so tensor-parallel ranks of any architecture
-    // routing on identical streams select identical experts. cuBLAS remains the fallback for
-    // shapes neither covers
+    // routing on identical streams select identical experts. When deterministic int8 routing is
+    // disabled (EXL3_ROUTING_DET=0), small batches (2 <= R <= 8) on ROCm use routing_gemv_multi_kernel
+    // (reads gate_t once across rows); larger batches (R >= 9) fall through to hipBLAS/cuBLAS hgemm.
     int k = hidden.size(-1);
     int E = scores.size(-1);
-    bool bsz1 = hidden.numel() == k;
+    int R = (int) (hidden.numel() / k);
+    bool bsz1 = R == 1;
+    static const bool multi_en = !(std::getenv("EXL3_ROUTING_MULTI") && std::getenv("EXL3_ROUTING_MULTI")[0] == '0');
 
     if (!bsz1 && gate_i8.has_value() && gate_sb.has_value() && routing_gemm_det_fits(hidden, gate_i8.value(), gate_sb.value(), scores))
     {
@@ -301,6 +369,19 @@ void routing_gemv
             k, E
         );
     }
+    #ifdef __HIP_PLATFORM_AMD__
+    else if (multi_en && !bsz1 && R <= 8 && gate_t.has_value() && (k % 8 == 0) && hidden.is_contiguous() && scores.is_contiguous())
+    {
+        const int grid = CEIL_DIVIDE(E, RGEMV_WARPS);
+        const half* x_p = (const half*) hidden.data_ptr();
+        const half* gt_p = (const half*) gate_t.value().data_ptr();
+        half* sc_p = (half*) scores.data_ptr();
+        if (R <= 4)
+            routing_gemv_multi_kernel<4><<<grid, RGEMV_WARPS * 32, 0, stream>>>(x_p, gt_p, sc_p, k, E, R);
+        else
+            routing_gemv_multi_kernel<8><<<grid, RGEMV_WARPS * 32, 0, stream>>>(x_p, gt_p, sc_p, k, E, R);
+    }
+    #endif
     else
     {
         hgemm(hidden, gate, scores);

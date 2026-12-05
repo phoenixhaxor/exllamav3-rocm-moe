@@ -586,22 +586,31 @@ class GatedResidual(Module):
         y: torch.Tensor,
         post: torch.Tensor,
         comb: torch.Tensor | None,
-        params: dict
+        params: dict,
+        abl: tuple | None = None,
     ):
         """Residual update for one sublayer site, in place: x <- x + post (x) y (comb unused).
+        Optional abl = (a, b, s) fuses sublayer directional ablation into the same pass.
         Conversion must NOT run the in-place path: the capture and advance passes forward the
         SAME stored input states twice (mHC apply_ has the same guard)."""
         if "quant_preserve" in params or "capture" in params:
+            if abl is not None:
+                from .transformer import apply_ablation
+                y = apply_ablation(y.clone(), abl)
             return x + post.unsqueeze(-1) * y.float().unsqueeze(-2)
         b, s = x.shape[:2]
         y2 = y.reshape(b * s, self.hidden_size)
         if y2.dtype not in (torch.half, torch.float):
             y2 = y2.half()
+        abl_a, abl_b, abl_s = abl if abl is not None else (None, None, None)
         ext.hc_apply(
             x.view(b * s, self.hc_mult, self.hidden_size),
             y2.contiguous(),
             post.reshape(b * s, self.hc_mult).contiguous(),
             None,
+            abl_a,
+            abl_b,
+            abl_s,
         )
         return x
 

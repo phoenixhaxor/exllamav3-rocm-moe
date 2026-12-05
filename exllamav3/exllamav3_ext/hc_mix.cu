@@ -1352,12 +1352,137 @@ void hc_head
     );
 }
 
+template <int H, typename Y_T>
+__global__ __launch_bounds__(1024)
+void hc_apply_ablate_kernel
+(
+    float* __restrict__ x,
+    const Y_T* __restrict__ y,
+    const float* __restrict__ post,
+    const float* __restrict__ a,
+    const float* __restrict__ b,
+    const float* __restrict__ s,
+    const int D
+)
+{
+    const int r = blockIdx.x;
+    const int D4 = D / 4;
+    const Y_T* yr = y + (size_t) r * D;
+    const float4* a4 = (const float4*) a;
+    const float4* b4 = (const float4*) b;
+    const float4* s4 = (const float4*) s;
+    const bool cached = D4 <= 2 * (int) blockDim.x;
+
+    auto load_y4 = [&](int c) -> float4 {
+        if constexpr (std::is_same_v<Y_T, half>)
+        {
+            const half2* y2 = (const half2*) yr;
+            const float2 lo = __half22float2(y2[c * 2]);
+            const float2 hi = __half22float2(y2[c * 2 + 1]);
+            return make_float4(lo.x, lo.y, hi.x, hi.y);
+        }
+        else
+            return ((const float4*) yr)[c];
+    };
+
+    float4 v[2];
+    float acc = 0.0f;
+    if (cached)
+    {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int c = threadIdx.x + j * blockDim.x;
+            if (c < D4)
+            {
+                v[j] = load_y4(c);
+                const float4 w = a4[c];
+                acc = fmaf(v[j].x, w.x, acc);
+                acc = fmaf(v[j].y, w.y, acc);
+                acc = fmaf(v[j].z, w.z, acc);
+                acc = fmaf(v[j].w, w.w, acc);
+            }
+        }
+    }
+    else
+    {
+        for (int c = threadIdx.x; c < D4; c += blockDim.x)
+        {
+            const float4 u = load_y4(c);
+            const float4 w = a4[c];
+            acc = fmaf(u.x, w.x, acc);
+            acc = fmaf(u.y, w.y, acc);
+            acc = fmaf(u.z, w.z, acc);
+            acc = fmaf(u.w, w.w, acc);
+        }
+    }
+
+    for (int o = warpSize / 2; o > 0; o >>= 1)
+        acc += __shfl_xor_sync(EXL3_FULL_MASK, acc, o);
+
+    __shared__ float red[64];
+    const int lane = threadIdx.x % warpSize;
+    const int wid = threadIdx.x / warpSize;
+    const int nw = blockDim.x / warpSize;
+    if (lane == 0) red[wid] = acc;
+    __syncthreads();
+    float t = 0.0f;
+    for (int w = 0; w < nw; ++w) t += red[w];
+
+    float post_r[H];
+    #pragma unroll
+    for (int h = 0; h < H; ++h)
+        post_r[h] = __ldg(post + (size_t) r * H + h);
+
+    float4* x4 = (float4*) (x + (size_t) r * H * D);
+    auto apply = [&](float4 u, int c) {
+        const float4 q = b4[c];
+        if (s)
+        {
+            const float4 m = s4[c];
+            u.x *= m.x; u.y *= m.y; u.z *= m.z; u.w *= m.w;
+        }
+        u.x = fmaf(-q.x, t, u.x);
+        u.y = fmaf(-q.y, t, u.y);
+        u.z = fmaf(-q.z, t, u.z);
+        u.w = fmaf(-q.w, t, u.w);
+        #pragma unroll
+        for (int h = 0; h < H; ++h)
+        {
+            float4 xv = x4[(size_t) h * D4 + c];
+            xv.x = fmaf(post_r[h], u.x, xv.x);
+            xv.y = fmaf(post_r[h], u.y, xv.y);
+            xv.z = fmaf(post_r[h], u.z, xv.z);
+            xv.w = fmaf(post_r[h], u.w, xv.w);
+            x4[(size_t) h * D4 + c] = xv;
+        }
+    };
+
+    if (cached)
+    {
+        #pragma unroll
+        for (int j = 0; j < 2; ++j)
+        {
+            const int c = threadIdx.x + j * blockDim.x;
+            if (c < D4) apply(v[j], c);
+        }
+    }
+    else
+    {
+        for (int c = threadIdx.x; c < D4; c += blockDim.x)
+            apply(load_y4(c), c);
+    }
+}
+
 void hc_apply
 (
     at::Tensor x,                        // (R, H, D) float, updated IN PLACE
     const at::Tensor& y,                 // (R, D) float or half
     const at::Tensor& post,              // (R, H) float
-    const c10::optional<at::Tensor>& comb   // (R, H, H) float, or none (x[h] += post[h] * y)
+    const c10::optional<at::Tensor>& comb,   // (R, H, H) float, or none (x[h] += post[h] * y)
+    const c10::optional<at::Tensor>& abl_a,
+    const c10::optional<at::Tensor>& abl_b,
+    const c10::optional<at::Tensor>& abl_s
 )
 {
     const at::cuda::OptionalCUDAGuard device_guard(x.device());
@@ -1373,6 +1498,44 @@ void hc_apply
     TORCH_CHECK(D % 4 == 0, "hc_apply: dims");
     TORCH_CHECK(y.size(0) == R && y.size(-1) == D, "hc_apply: y shape");
     TORCH_CHECK(post.size(0) == R, "hc_apply: gate shapes");
+    if (R == 0) return;
+
+    if (abl_a.has_value())
+    {
+        TORCH_CHECK(!comb.has_value(), "hc_apply: fused ablation does not support comb");
+        TORCH_CHECK(abl_b.has_value(), "hc_apply: abl_b required when abl_a is provided");
+        TORCH_CHECK(abl_a->dtype() == at::kFloat && abl_b->dtype() == at::kFloat, "hc_apply: abl_a, abl_b must be fp32");
+        TORCH_CHECK(abl_a->is_contiguous() && abl_b->is_contiguous(), "hc_apply: abl_a, abl_b must be contiguous");
+        TORCH_CHECK(abl_a->numel() == D && abl_b->numel() == D, "hc_apply: abl shape mismatch");
+        const float* s_ptr = nullptr;
+        if (abl_s.has_value())
+        {
+            TORCH_CHECK(abl_s->dtype() == at::kFloat && abl_s->is_contiguous() && abl_s->numel() == D, "hc_apply: bad abl_s");
+            s_ptr = (const float*) abl_s->data_ptr();
+        }
+        int threads = ((D / 4 + 1) / 2 + 31) / 32 * 32;
+        threads = threads < 32 ? 32 : (threads > 1024 ? 1024 : threads);
+        if (y.dtype() == at::kHalf)
+        {
+            hc_apply_ablate_kernel<4, half><<<R, threads, 0, stream>>>
+            (
+                (float*) x.data_ptr(), (const half*) y.data_ptr(), (const float*) post.data_ptr(),
+                (const float*) abl_a->data_ptr(), (const float*) abl_b->data_ptr(), s_ptr, D
+            );
+        }
+        else
+        {
+            TORCH_CHECK(y.dtype() == at::kFloat, "hc_apply: y must be half or float");
+            hc_apply_ablate_kernel<4, float><<<R, threads, 0, stream>>>
+            (
+                (float*) x.data_ptr(), (const float*) y.data_ptr(), (const float*) post.data_ptr(),
+                (const float*) abl_a->data_ptr(), (const float*) abl_b->data_ptr(), s_ptr, D
+            );
+        }
+        cuda_check(cudaPeekAtLastError());
+        return;
+    }
+
     const float* comb_p = nullptr;
     if (comb)
     {

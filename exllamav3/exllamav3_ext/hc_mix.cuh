@@ -40,7 +40,10 @@ void hc_apply
     at::Tensor x,
     const at::Tensor& y,
     const at::Tensor& post,
-    const c10::optional<at::Tensor>& comb
+    const c10::optional<at::Tensor>& comb,
+    const c10::optional<at::Tensor>& abl_a = c10::nullopt,
+    const c10::optional<at::Tensor>& abl_b = c10::nullopt,
+    const c10::optional<at::Tensor>& abl_s = c10::nullopt
 );
 
 void gr_mix

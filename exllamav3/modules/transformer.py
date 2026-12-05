@@ -4,7 +4,7 @@ import torch
 from ..util.tensor import to2
 from ..model.config import Config
 from . import Module, RMSNorm, LayerNorm, Attention, GatedDeltaNet, GatedMLP, MLP, BlockSparseMLP, Linear
-from .hyperconnections import HyperConnection
+from .hyperconnections import HyperConnection, GatedResidual
 from ..util import profile_opt
 import os
 from ..ext import exllamav3_ext as ext
@@ -221,10 +221,17 @@ class TransformerBlock(Module):
             else:
                 y = x.half()
             y = self.attn.forward(y, params)
-            # Ablation deferred into the MLP input norm when that norm takes the residual add
+            # Ablation deferred into the MLP input norm or GatedResidual apply_ when fused
             abl_resid = None
+            abl_hc_attn = None
             if self.abl_attn is not None:
                 if (
+                    _abl_fuse and self.attn_hc is not None and self.attn_resid_scalar is None and
+                    isinstance(self.attn_hc, GatedResidual) and
+                    "quant_preserve" not in params and "capture" not in params
+                ):
+                    abl_hc_attn = self.abl_attn
+                elif (
                     _abl_fuse and y.dtype == torch.float and self.attn_resid_scalar is None and
                     not self.attn_hc and not self.attn_post_norm and not self.mlp_hc and
                     self.mlp is not None and isinstance(self.mlp_norm, RMSNorm) and
@@ -238,7 +245,7 @@ class TransformerBlock(Module):
             if self.attn_resid_scalar is not None:
                 y *= self.attn_resid_scalar
             if self.attn_hc:
-                x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params)
+                x = self.attn_hc.apply_(x, y, hc_post, hc_comb, params, **({"abl": abl_hc_attn} if abl_hc_attn is not None else {}))
             elif self.attn_post_norm:
                 self.attn_post_norm.forward(y, params, residual = x)
             elif self.mlp is not None and self.mlp_norm is not None and self.mlp_norm.can_fuse_residual(x, y):
@@ -268,12 +275,20 @@ class TransformerBlock(Module):
                 params.get("resid_defer") and not export_state and self.layer_scalar_f is None and
                 (out_dtype or self.out_dtype) in (None, x.dtype)
             )
-            if self.abl_mlp is not None and not (_abl_fuse and defer):
-                apply_ablation(y, self.abl_mlp)
+            abl_hc_mlp = None
+            if self.abl_mlp is not None:
+                if (
+                    _abl_fuse and self.mlp_hc is not None and self.mlp_resid_scalar is None and
+                    isinstance(self.mlp_hc, GatedResidual) and
+                    "quant_preserve" not in params and "capture" not in params
+                ):
+                    abl_hc_mlp = self.abl_mlp
+                elif not (_abl_fuse and defer):
+                    apply_ablation(y, self.abl_mlp)
             if self.mlp_resid_scalar is not None:
                 y *= self.mlp_resid_scalar
             if self.mlp_hc:
-                x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params)
+                x = self.mlp_hc.apply_(x, y, hc_post, hc_comb, params, **({"abl": abl_hc_mlp} if abl_hc_mlp is not None else {}))
             elif self.mlp_post_norm:
                 self.mlp_post_norm.forward(y, params, residual = x)
             elif (
