@@ -1,5 +1,6 @@
 from __future__ import annotations
 from functools import cached_property
+import threading
 from typing import Callable
 import torch
 from .config import Config
@@ -9,6 +10,28 @@ from .model_tp import Model_TPMixin
 from .model_ls import Model_LSMixin
 from ..util.tensor import g_tensor_cache
 from ..cache.recurrent_util import advance_recurrent_states
+
+_vision_forward_lock = threading.Lock()
+_blas_warmed_threads: set[tuple[int, int]] = set()
+
+
+def _warm_thread_blas(device: torch.device) -> None:
+    """Ensure the current thread has an initialized cuBLAS/hipBLAS handle on `device`."""
+    if not torch.cuda.is_available() or device.type != "cuda":
+        return
+    dev_idx = device.index if device.index is not None else torch.cuda.current_device()
+    key = (threading.get_ident(), dev_idx)
+    if key in _blas_warmed_threads:
+        return
+    from ..ext import exllamav3_ext as _ext
+    dev = torch.device("cuda", dev_idx)
+    a = torch.zeros((16, 16), dtype = torch.float16, device = dev)
+    c = torch.zeros((16, 16), dtype = torch.float16, device = dev)
+    _ext.hgemm(a, a, c)
+    _ = torch.mm(a, a)
+    torch.cuda.synchronize(dev)
+    del a, c, _
+    _blas_warmed_threads.add(key)
 
 class Model(Model_TPMixin, Model_LSMixin):
 
@@ -175,6 +198,12 @@ class Model(Model_TPMixin, Model_LSMixin):
 
         model = config.model_classes[component](config, **kwargs)
         model.component = component
+
+        if component == "vision" and torch.cuda.is_available():
+            try:
+                _warm_thread_blas(torch.device("cuda", torch.cuda.current_device()))
+            except Exception:
+                pass
 
         # Compile layer map after model is constructed (before any caches are attached)
         model.prepare_layer_map()
@@ -370,6 +399,20 @@ class Model(Model_TPMixin, Model_LSMixin):
             return y
 
 
+    def _forward_impl(self, input_ids: torch.Tensor, params: dict):
+        x = self.prepare_inputs(input_ids, params)
+        if self.loaded_tp:
+            y = self.forward_tp(x, params, self.last_kv_module_idx, self.modules)
+            advance_recurrent_states(input_ids, params, self)
+            return y
+        else:
+            for m in self._get_prefetch_layers:
+                m.prefetch(x, params)
+            y = self.forward_ls(x, params)
+            advance_recurrent_states(input_ids, params, self)
+            return y
+
+
     @torch.inference_mode
     def forward(self, input_ids: torch.Tensor, params: dict | None = None):
         """
@@ -382,17 +425,22 @@ class Model(Model_TPMixin, Model_LSMixin):
         """
         if params is None:
             params = {}
-        x = self.prepare_inputs(input_ids, params)
-        if self.loaded_tp:
-            y = self.forward_tp(x, params, self.last_kv_module_idx, self.modules)
-            advance_recurrent_states(input_ids, params, self)
-            return y
-        else:
-            for m in self._get_prefetch_layers:
-                m.prefetch(x, params)
-            y = self.forward_ls(x, params)
-            advance_recurrent_states(input_ids, params, self)
-            return y
+        if getattr(self, "component", "text") == "vision" and torch.cuda.is_available():
+            devs = [
+                d for d in (self.active_devices or [])
+                if isinstance(d, torch.device) and d.type == "cuda"
+            ]
+            if not devs:
+                devs = [torch.device("cuda", torch.cuda.current_device())]
+            with _vision_forward_lock:
+                torch.cuda.empty_cache()
+                for dev in devs:
+                    _warm_thread_blas(dev)
+                try:
+                    return self._forward_impl(input_ids, params)
+                finally:
+                    torch.cuda.empty_cache()
+        return self._forward_impl(input_ids, params)
 
 
     @torch.inference_mode
