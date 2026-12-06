@@ -7,6 +7,7 @@ import torch.nn.functional as F
 from .module import Module
 from .linear import Linear
 from .rmsnorm import RMSNorm
+from ..constants import PAGE_SIZE
 from ..model.config import Config
 
 """
@@ -755,30 +756,98 @@ class QSAIndexer(Module):
             R = bsz * seq
             q_rows = q.reshape(R, attn.num_q_heads, attn.head_dim).contiguous()
             bt_rows = None
-            if kvs.slot_fits(R, indices.shape[1]):
+            k_pad_ind = indices.shape[1]
+            max_slot_rows = kvs.slot_max_rows(k_pad_ind) if hasattr(kvs, "slot_max_rows") else (R if kvs.slot_fits(R, k_pad_ind) else 0)
+            if kvs.slot_fits(R, k_pad_ind):
                 rows = kvs.resolve(indices, block_table, seq)
                 o = qsa_sparse_attend_rows(
                     q_rows, kvs.s_qk, kvs.s_qv, rows, attn.sm_scale,
                     qc = (kvs.s_sk, kvs.s_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
                 )
+            elif max_slot_rows >= seq:
+                # Chunk across batch rows so MTP verify / multi-row decode stays inside the existing VRAM slot pool
+                chunk_b = max(1, max_slot_rows // seq)
+                o = torch.empty_like(q_rows)
+                for b0 in range(0, bsz, chunk_b):
+                    b1 = min(b0 + chunk_b, bsz)
+                    r0, r1 = b0 * seq, b1 * seq
+                    sub_rows = kvs.resolve(indices[r0:r1].contiguous(), block_table[b0:b1], seq)
+                    o[r0:r1] = qsa_sparse_attend_rows(
+                        q_rows[r0:r1], kvs.s_qk, kvs.s_qv, sub_rows, attn.sm_scale,
+                        qc = (kvs.s_sk, kvs.s_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
+                    )
             else:
                 if getattr(kvs, "compact_stage", False):
                     raw_bt = params.get("block_table") if params is not None else None
                     bt_cpu = raw_bt if (isinstance(raw_bt, torch.Tensor) and raw_bt.device.type == "cpu") else None
-                    (st_qk, st_qv, st_sk, st_sv), bt_st = kvs.stage_compact(
-                        block_table, cache_seqlens_cpu, seq, block_table_cpu = bt_cpu, params = params
-                    )
+                    npr = block_table.shape[1]
+                    seq_pages = [min(-(-(int(cache_seqlens_cpu[b]) + seq) // PAGE_SIZE), npr) for b in range(bsz)]
+                    max_pages = kvs.stage_max_pages() if hasattr(kvs, "stage_max_pages") else 800
+                    if sum(seq_pages) <= max_pages:
+                        (st_qk, st_qv, st_sk, st_sv), bt_st = kvs.stage_compact(
+                            block_table, cache_seqlens_cpu, seq, block_table_cpu = bt_cpu, params = params
+                        )
+                        bt_rows_st = bt_st.int().unsqueeze(1).expand(bsz, seq, -1) \
+                            .reshape(R, -1).contiguous()
+                        o = qsa_sparse_attend_rows(
+                            q_rows, st_qk, st_qv, indices, attn.sm_scale,
+                            block_table = bt_rows_st, page_size = st_qk.shape[1],
+                            qc = (st_sk, st_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
+                        )
+                    else:
+                        # Bound transient compact staging VRAM across concurrent prefill sequences
+                        o = torch.empty_like(q_rows)
+                        b = 0
+                        while b < bsz:
+                            if seq_pages[b] > max_pages and max_slot_rows >= 1:
+                                bt_b = block_table[b : b + 1]
+                                base_r = b * seq
+                                for s0 in range(0, seq, max_slot_rows):
+                                    s1 = min(s0 + max_slot_rows, seq)
+                                    sub_r = s1 - s0
+                                    sub_rows = kvs.resolve(
+                                        indices[base_r + s0 : base_r + s1].contiguous(), bt_b, sub_r
+                                    )
+                                    o[base_r + s0 : base_r + s1] = qsa_sparse_attend_rows(
+                                        q_rows[base_r + s0 : base_r + s1], kvs.s_qk, kvs.s_qv, sub_rows, attn.sm_scale,
+                                        qc = (kvs.s_sk, kvs.s_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
+                                    )
+                                b += 1
+                            else:
+                                b0 = b
+                                group_pages = seq_pages[b]
+                                b1 = b + 1
+                                while b1 < bsz and group_pages + seq_pages[b1] <= max_pages:
+                                    group_pages += seq_pages[b1]
+                                    b1 += 1
+                                sub_bt = block_table[b0:b1]
+                                sub_bt_cpu = bt_cpu[b0:b1] if bt_cpu is not None else None
+                                sub_sl = cache_seqlens_cpu[b0:b1]
+                                ckey = (id(block_table), id(cache_seqlens_cpu), b0, b1)
+                                (st_qk, st_qv, st_sk, st_sv), bt_st = kvs.stage_compact(
+                                    sub_bt, sub_sl, seq,
+                                    block_table_cpu = sub_bt_cpu, params = params, cache_key = ckey,
+                                )
+                                r0, r1 = b0 * seq, b1 * seq
+                                bt_rows_st = bt_st.int().unsqueeze(1).expand(b1 - b0, seq, -1) \
+                                    .reshape(r1 - r0, -1).contiguous()
+                                o[r0:r1] = qsa_sparse_attend_rows(
+                                    q_rows[r0:r1], st_qk, st_qv, indices[r0:r1], attn.sm_scale,
+                                    block_table = bt_rows_st, page_size = st_qk.shape[1],
+                                    qc = (st_sk, st_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
+                                )
+                                del st_qk, st_qv, st_sk, st_sv, bt_st, bt_rows_st
+                                b = b1
                 else:
                     st_qk, st_qv, st_sk, st_sv = kvs.stage(block_table, cache_seqlens_cpu, seq)
                     bt_st = block_table
-                bt_rows_st = bt_st.int().unsqueeze(1).expand(bsz, seq, -1) \
-                    .reshape(R, -1).contiguous()
-                o = qsa_sparse_attend_rows(
-                    q_rows, st_qk, st_qv, indices, attn.sm_scale,
-                    block_table = bt_rows_st, page_size = st_qk.shape[1],
-                    qc = (st_sk, st_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
-                )
-                if not getattr(kvs, "compact_stage", False):
+                    bt_rows_st = bt_st.int().unsqueeze(1).expand(bsz, seq, -1) \
+                        .reshape(R, -1).contiguous()
+                    o = qsa_sparse_attend_rows(
+                        q_rows, st_qk, st_qv, indices, attn.sm_scale,
+                        block_table = bt_rows_st, page_size = st_qk.shape[1],
+                        qc = (st_sk, st_sv, kb, vb), n_kv_heads = attn.num_kv_heads,
+                    )
                     bt_rows = bt_rows_st
             if kvs.verify:
                 # Debug (EXL3_KV_STREAM_VERIFY=1): the same reader straight over the host copy must agree bit for bit

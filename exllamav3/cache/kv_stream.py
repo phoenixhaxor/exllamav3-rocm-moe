@@ -15,6 +15,7 @@ kv_stream_min = int(os.environ.get("EXL3_KV_STREAM_MIN", 65536))
 kv_stream_slots = int(os.environ.get("EXL3_KV_STREAM_SLOTS", 8192))
 kv_stream_compact_stage = os.environ.get("EXL3_KV_STREAM_COMPACT_STAGE", "1") != "0"
 kv_stream_stage_cap_pages = int(os.environ.get("EXL3_KV_STREAM_STAGE_CAP_PAGES", 128))
+kv_stream_stage_max_pages = int(os.environ.get("EXL3_KV_STREAM_STAGE_MAX_PAGES", 800))
 _kv_stream_stats = int(os.environ.get("EXL3_KV_STREAM_STATS", 0))
 _kv_stream_verify = os.environ.get("EXL3_KV_STREAM_VERIFY", "0") != "0"
 kv_verify_totals = {"calls": 0, "rows": 0, "mismatch": 0, "max_diff": 0.0}
@@ -102,6 +103,13 @@ class KVStream:
     def slot_fits(self, rows: int, k_pad: int) -> bool:
         return rows * (k_pad // BLOCK_TOKENS + 2) <= self.n_slots
 
+    def slot_max_rows(self, k_pad: int) -> int:
+        per_row = k_pad // BLOCK_TOKENS + 2
+        return self.n_slots // per_row if per_row > 0 else 0
+
+    def stage_max_pages(self) -> int:
+        return max(1, int(os.environ.get("EXL3_KV_STREAM_STAGE_MAX_PAGES", kv_stream_stage_max_pages)))
+
     def resolve(self, indices: torch.Tensor, block_table: torch.Tensor, seq: int) -> torch.Tensor:
         """Make every block the selection names resident; returns the selection as slot rows"""
         bt = block_table if block_table.dtype == torch.int else block_table.int()
@@ -174,6 +182,7 @@ class KVStream:
         seq: int,
         block_table_cpu: torch.Tensor | None = None,
         params: dict | None = None,
+        cache_key = None,
     ):
         """Copy only the job's unique active pages into a compact VRAM staging buffer via PCIe DMA,
         returning (staging_tensors, remapped_block_table). Reuses per-forward plan on params."""
@@ -183,7 +192,10 @@ class KVStream:
         pkey = None
         if params is not None:
             pcache = params.setdefault("_kv_stage_compact_plan", {})
-            pkey = (id(block_table), id(cache_seqlens_cpu), seq, num_total_pages, self.device)
+            if cache_key is not None:
+                pkey = (cache_key, seq, num_total_pages, self.device)
+            else:
+                pkey = (id(block_table), id(cache_seqlens_cpu), seq, num_total_pages, self.device)
             plan = pcache.get(pkey)
 
         if plan is None:
