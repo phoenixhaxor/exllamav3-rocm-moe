@@ -11,7 +11,7 @@ _seg_graph_max_r = int(os.environ.get("EXL3_SEG_GRAPH_MAX_R", "8"))
 _seg_graph_verify = os.environ.get("EXL3_SEG_GRAPH_VERIFY", "0") != "0"
 
 from ..modules.attn import prepare_for_attn
-from ..cache.recurrent_util import prepare_for_recurrence
+from ..cache.recurrent_util import prepare_for_recurrence, _get_slot_tensor
 from ..util.tensor import get_for_device, g_tensor_cache
 from ..util.memory import (
     set_memory_fraction_reserve,
@@ -319,7 +319,95 @@ class Model_LSMixin(ABC):
             yield
 
 
-    def _loop_pre_module(self, adapter, module, instance: int, x: torch.Tensor, params: dict, state: dict) -> torch.Tensor:
+    @staticmethod
+    def _flush_resid_pending(x: torch.Tensor, params: dict) -> torch.Tensor:
+        pending = params.pop("resid_pending", None)
+        pending_abl = params.pop("resid_pending_abl", None)
+        if pending is not None:
+            if pending_abl is not None:
+                from ..modules.transformer import apply_ablation
+                apply_ablation(pending, pending_abl)
+            x += pending
+        return x
+
+    @staticmethod
+    def _build_loop_sub_params(
+        params: dict,
+        loop_rows: list[int],
+        row_think: tuple[bool, ...] | None,
+        adapter,
+    ) -> dict:
+        """Build an isolated sub-batch params dict for forked loop passes (instance >= 1)."""
+        idx_cpu = torch.tensor(loop_rows, dtype = torch.long)
+        sp = dict(params)
+        for k in (
+            "dev_cache",
+            "_kv_stage_compact_plan",
+            "_qsa_dense_indices",
+            "_mla_host_seqlens",
+            "_as_dsa_indices",
+            "pinned_staging",
+            "batch_shape",
+            "export_state_layers",
+            "export_state_norm_keys",
+            "export_states",
+            "indexed_embeddings",
+            "loop_row_passes",
+            "loop_row_think",
+            "resid_pending",
+            "resid_pending_abl",
+        ):
+            sp.pop(k, None)
+        for k in list(sp.keys()):
+            if isinstance(k, tuple) and len(k) > 0 and k[0] == "_vl_rows":
+                sp.pop(k, None)
+
+        for key in ("block_table", "cache_seqlens", "positions", "position_ids", "input_ids"):
+            t = params.get(key)
+            if isinstance(t, torch.Tensor):
+                idx = idx_cpu if t.device.type == "cpu" else idx_cpu.to(t.device)
+                sp[key] = t.index_select(0, idx).contiguous()
+
+        rs = params.get("recurrent_states")
+        if rs is not None:
+            sub_rs = [rs[r] for r in loop_rows]
+            sp["recurrent_states"] = sub_rs
+            sp["recurrent_slots"] = _get_slot_tensor(tuple(r.slot for r in sub_rs))
+            if params.get("recurrent_history"):
+                sp["replay_slots"] = _get_slot_tensor(
+                    tuple(getattr(r, "replay_slot", orig_i) for orig_i, r in zip(loop_rows, sub_rs))
+                )
+            else:
+                sp.pop("replay_slots", None)
+
+        if adapter is not None and adapter.cfg.loop_cd_think_only and row_think is not None:
+            sub_think = [row_think[r] for r in loop_rows]
+            if not any(sub_think):
+                sp["loop_cd_active"] = False
+                sp.pop("loop_cd_row_scale", None)
+            elif all(sub_think):
+                sp["loop_cd_active"] = True
+                sp.pop("loop_cd_row_scale", None)
+            else:
+                sp["loop_cd_active"] = True
+                dev_cd = adapter.device if adapter.device is not None else torch.device("cpu")
+                sp["loop_cd_row_scale"] = torch.tensor(
+                    [1.0 if t else 0.0 for t in sub_think],
+                    dtype = torch.float32,
+                    device = dev_cd,
+                )
+        return sp
+
+    def _loop_pre_module(
+        self,
+        adapter,
+        module,
+        instance: int,
+        x: torch.Tensor,
+        params: dict,
+        state: dict,
+        loop_idx: torch.Tensor | None = None,
+    ) -> torch.Tensor:
         lid = getattr(module, "layer_idx", None)
         if params.get("loop_passes") == 1:
             if adapter.cfg.t1_skip_coda:
@@ -331,7 +419,10 @@ class Model_LSMixin(ABC):
         cs, ce = adapter.cfg.core_start, adapter.cfg.core_end
         if lid is not None and lid >= 0:
             if lid == cs and instance == 0 and state["anchor"] is None:
-                state["anchor"] = x.clone()
+                if loop_idx is not None:
+                    state["anchor"] = x.index_select(0, loop_idx if x.device.type == "cpu" else loop_idx.to(x.device))
+                else:
+                    state["anchor"] = x.clone()
             if lid == cs and instance >= 1:
                 state["m_penult"] = state["m_prev"]
                 if hasattr(adapter, "apply_workspace_entry_with_unit"):
@@ -361,6 +452,7 @@ class Model_LSMixin(ABC):
         x: torch.Tensor,
         state: dict,
         params: dict | None = None,
+        loop_idx: torch.Tensor | None = None,
     ) -> torch.Tensor:
         if params is not None and params.get("loop_passes") == 1:
             return x
@@ -368,12 +460,16 @@ class Model_LSMixin(ABC):
         cs, ce, T = adapter.cfg.core_start, adapter.cfg.core_end, adapter.cfg.num_passes
         if lid is not None and lid >= 0:
             if lid == cs - 1 and instance == 0:
-                state["anchor"] = x.clone()
+                if loop_idx is not None:
+                    state["anchor"] = x.index_select(0, loop_idx if x.device.type == "cpu" else loop_idx.to(x.device))
+                else:
+                    state["anchor"] = x.clone()
             if lid == ce - 1:
                 if instance == 0:
-                    state["m0"] = x
-                    state["m_prev"] = x
-                    state["m_penult"] = x
+                    if loop_idx is None:
+                        state["m0"] = x
+                        state["m_prev"] = x
+                        state["m_penult"] = x
                 else:
                     state["m_prev"] = x
                     state["h_all"] = None
@@ -536,8 +632,26 @@ class Model_LSMixin(ABC):
         from ..modules.transformer import TransformerBlock
         adapter = getattr(self, "loop_adapter", None)
         active_passes = params.get("loop_passes") if adapter is not None else None
+        row_passes = params.get("loop_row_passes") if adapter is not None else None
+        row_think = params.get("loop_row_think") if adapter is not None else None
+        loop_rows: list[int] | None = None
+        loop_idx_cpu: torch.Tensor | None = None
+        if (
+            adapter is not None and
+            row_passes is not None and
+            not adapter.cfg.t1_skip_coda and
+            len(row_passes) == x.shape[0] and
+            set(row_passes) == {1, adapter.cfg.num_passes}
+        ):
+            loop_rows = [r for r, pv in enumerate(row_passes) if pv == adapter.cfg.num_passes]
+            loop_idx_cpu = torch.tensor(loop_rows, dtype = torch.long)
+            active_passes = adapter.cfg.num_passes
+
         mods = self.fwd_modules_t1 if (adapter is not None and active_passes == 1 and hasattr(self, "fwd_modules_t1")) else self.fwd_modules
         loop_state = {"anchor": None, "m0": None, "m_prev": None, "m_penult": None, "h_all": None} if adapter is not None else None
+        cur_params = params
+        x_full_saved: torch.Tensor | None = None
+        in_loop_fork = False
         seg_map = (
             self._get_gdn_segments(mods, adapter)
             if (_seg_graph_enable and not getattr(self, "_seg_graph_failed", False))
@@ -565,7 +679,7 @@ class Model_LSMixin(ABC):
                     seg_map.get(i)
                     if (
                         can_seg_base and
-                        params.get("resid_pending") is None and
+                        cur_params.get("resid_pending") is None and
                         x.is_cuda and
                         x.dim() == 4 and
                         1 <= x.shape[0] <= _seg_graph_max_bsz and
@@ -577,7 +691,7 @@ class Model_LSMixin(ABC):
                 if seg_entry is not None:
                     end_i, seg_id = seg_entry
                     dev = module.device
-                    recurrent_slots = get_for_device(params, "recurrent_slots", dev, None)
+                    recurrent_slots = get_for_device(cur_params, "recurrent_slots", dev, None)
                     cs_v = adapter.cfg.core_start if adapter is not None else -1
                     ce_v = adapter.cfg.core_end if adapter is not None else -1
                     start_lid = getattr(module, "layer_idx", -1)
@@ -595,7 +709,11 @@ class Model_LSMixin(ABC):
                             lid = getattr(module, "layer_idx", None)
                             if lid is not None and lid == cs_v:
                                 if instance == 0 and loop_state["anchor"] is None:
-                                    loop_state["anchor"] = x.clone()
+                                    if loop_idx_cpu is not None:
+                                        idx_a = loop_idx_cpu if x.device.type == "cpu" else loop_idx_cpu.to(x.device)
+                                        loop_state["anchor"] = x.index_select(0, idx_a)
+                                    else:
+                                        loop_state["anchor"] = x.clone()
                                 elif instance >= 1:
                                     loop_state["m_penult"] = loop_state["m_prev"]
                                     if hasattr(adapter, "apply_workspace_entry_with_unit"):
@@ -608,9 +726,9 @@ class Model_LSMixin(ABC):
                                         loop_state["anchor"] = None
 
                         bsz, seqlen = int(x.shape[0]), int(x.shape[1])
-                        save_history = bool(params.get("recurrent_history", False))
-                        replay_slots = get_for_device(params, "replay_slots", dev, None) if save_history else None
-                        cache_obj = params["recurrent_states"][0].cache
+                        save_history = bool(cur_params.get("recurrent_history", False))
+                        replay_slots = get_for_device(cur_params, "replay_slots", dev, None) if save_history else None
+                        cache_obj = cur_params["recurrent_states"][0].cache
                         h_all = loop_state.get("h_all") if loop_state is not None else None
                         use_h_all = (
                             adapter is not None and active_passes != 1 and h_all is not None and
@@ -654,7 +772,7 @@ class Model_LSMixin(ABC):
                         if slot["warmup"] < 2:
                             slot["warmup"] += 1
                             x = self._run_gdn_segment_body(
-                                mods, i, end_i, x, params, adapter, active_passes,
+                                mods, i, end_i, x, cur_params, adapter, active_passes,
                                 h_all if use_h_all else None,
                             )
                             i = end_i
@@ -674,7 +792,7 @@ class Model_LSMixin(ABC):
                             s_slots = recurrent_slots.clone()
                             s_replay_slots = replay_slots.clone() if replay_slots is not None else None
                             s_h_all = h_all.clone() if use_h_all else None
-                            cap_params = dict(params)
+                            cap_params = dict(cur_params)
                             cap_params.pop("dev_cache", None)
                             cap_params["recurrent_slots"] = s_slots
                             if s_replay_slots is not None:
@@ -715,39 +833,66 @@ class Model_LSMixin(ABC):
                             self._seg_graph_failed = True
                             self._seg_graphs.clear()
                             x = self._run_gdn_segment_body(
-                                mods, i, end_i, x, params, adapter, active_passes,
+                                mods, i, end_i, x, cur_params, adapter, active_passes,
                                 h_all if use_h_all else None,
                             )
                             i = end_i
                             continue
 
-                params["layer_instance"] = instance
-                if module.caps.get("logits_output") and (num := params.get("last_tokens_only")):
+                cur_params["layer_instance"] = instance
+                if module.caps.get("logits_output") and (num := cur_params.get("last_tokens_only")):
                     x = x[..., -num:, :].contiguous()
+                fork_idx = None if in_loop_fork else loop_idx_cpu
                 if adapter is not None:
-                    x = self._loop_pre_module(adapter, module, instance, x, params, loop_state)
-                x = module.prepare_for_device(x, params)
-                # Let a block hand its final residual add to the next block's input norm (same device)
+                    x = self._loop_pre_module(adapter, module, instance, x, cur_params, loop_state, loop_idx = fork_idx)
+                x = module.prepare_for_device(x, cur_params)
+                # Let a block hand its final residual add to the next block's input norm (same device),
+                # except across LoopAdapter anchor/fork/join boundaries where x itself is sliced or joined
                 nxt = mods[i + 1][0] if i + 1 < n_mods else None
-                params["resid_defer"] = (
-                    _resid_defer_enable and type(module) is TransformerBlock and type(nxt) is TransformerBlock and
+                lid = getattr(module, "layer_idx", None)
+                loop_boundary = (
+                    adapter is not None and active_passes != 1 and
+                    lid is not None and lid in (adapter.cfg.core_start - 1, adapter.cfg.core_end - 1)
+                )
+                cur_params["resid_defer"] = (
+                    _resid_defer_enable and not loop_boundary and
+                    type(module) is TransformerBlock and type(nxt) is TransformerBlock and
                     nxt.device == module.device
                 )
-                x = module.forward(x, params)
+                x = module.forward(x, cur_params)
                 if adapter is not None:
-                    x = self._loop_post_module(adapter, module, instance, x, loop_state, params)
+                    x = self._loop_post_module(adapter, module, instance, x, loop_state, cur_params, loop_idx = fork_idx)
+                    if loop_rows is not None and lid == adapter.cfg.core_end - 1:
+                        if not in_loop_fork and instance == 0:
+                            x = self._flush_resid_pending(x, cur_params)
+                            x_full_saved = x
+                            idx_f = loop_idx_cpu if x_full_saved.device.type == "cpu" else loop_idx_cpu.to(x_full_saved.device)
+                            x = x_full_saved.index_select(0, idx_f)
+                            loop_state["m0"] = x
+                            loop_state["m_prev"] = x
+                            loop_state["m_penult"] = x
+                            cur_params = self._build_loop_sub_params(params, loop_rows, row_think, adapter)
+                            in_loop_fork = True
+                        elif in_loop_fork and instance == adapter.cfg.num_passes - 1:
+                            x = self._flush_resid_pending(x, cur_params)
+                            idx_j = loop_idx_cpu if x_full_saved.device.type == "cpu" else loop_idx_cpu.to(x_full_saved.device)
+                            x_full_saved.index_copy_(0, idx_j, x.to(device = x_full_saved.device, dtype = x_full_saved.dtype))
+                            x = x_full_saved
+                            x_full_saved = None
+                            cur_params = params
+                            in_loop_fork = False
+                            loop_state["m0"] = None
+                            loop_state["m_prev"] = None
+                            loop_state["m_penult"] = None
+                            loop_state["h_all"] = None
                 i += 1
         finally:
-            if adapter is not None:
-                params.pop("loop_loras", None)
-                params.pop("loop_skip_coda", None)
-            params.pop("resid_defer", None)
-        pending = params.pop("resid_pending", None)
-        pending_abl = params.pop("resid_pending_abl", None)
-        if pending is not None:
-            if pending_abl is not None:
-                from ..modules.transformer import apply_ablation
-                apply_ablation(pending, pending_abl)
-            x += pending
+            cleanup_dicts = (params,) if cur_params is params else (params, cur_params)
+            for p_clean in cleanup_dicts:
+                if adapter is not None:
+                    p_clean.pop("loop_loras", None)
+                    p_clean.pop("loop_skip_coda", None)
+                p_clean.pop("resid_defer", None)
+        x = self._flush_resid_pending(x, params)
         return x
 

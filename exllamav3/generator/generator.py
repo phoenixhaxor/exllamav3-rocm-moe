@@ -52,6 +52,9 @@ _mtp_batch_off_min = int(os.environ.get("EXL3_MTP_BATCH_OFF_MIN", 0))
 # verify rows
 _mtp_lookup_batch = os.environ.get("EXL3_MTP_LOOKUP_BATCH", "0") != "0"
 
+# Fuse mixed T=1 / T>=2 rows in one unified model.forward() pass, forking only T>=2 rows for core pass 1..T-1
+_loop_fused_mixed = os.environ.get("EXL3_LOOP_FUSED_MIXED", "1") != "0"
+
 # EXL3_MB_OVERLAP: decode batches of at least EXL3_MB_OVERLAP_MIN rows run as two micro-batches interleaved at every
 # CPU-split MoE layer (Model.forward_overlap), so the GPU computes one micro-batch while the CPU worker computes the
 # other's experts. "seq" runs the same split without interleaving (A/B checks). Needs the greenlet package
@@ -1580,6 +1583,18 @@ class Generator:
         bsz = batch_ids.shape[0]
         batch_states = params.get("recurrent_states")
         if batch_states is not None and len(batch_states) != bsz:
+            return self.model.forward(input_ids = batch_ids, params = params)
+
+        if (
+            _loop_fused_mixed and
+            not self.model.loaded_tp and
+            not cfg.t1_skip_coda and
+            set(row_passes) == {1, cfg.num_passes}
+        ):
+            params["loop_passes"] = cfg.num_passes
+            params["loop_row_passes"] = tuple(row_passes)
+            if cfg.loop_cd_think_only:
+                params["loop_row_think"] = tuple(row_think)
             return self.model.forward(input_ids = batch_ids, params = params)
 
         groups: dict[int, list[int]] = {}
